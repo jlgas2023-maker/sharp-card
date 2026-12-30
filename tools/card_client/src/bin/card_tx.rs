@@ -12,6 +12,11 @@
 //!   card_tx top-up HOLDER NUMBER LAMPORTS BLOCKHASH
 //!   card_tx deposit-sharp HOLDER CONFIG NUMBER AMOUNT BLOCKHASH [--from TOKEN_ACCOUNT]
 //!   card_tx swap HOLDER CONFIG NUMBER LEG AMOUNT_IN MIN_OUT JUPITER_JSON_FILE BLOCKHASH
+//!   card_tx read-order ORDER_DATA_BASE64
+//!   card_tx place-order HOLDER CONFIG NUMBER BUYER WAIT0 .. WAIT5 MIN0 .. MIN5 EXPIRES_AT FEE_PER_LEG BLOCKHASH [--create LAMPORTS | --top-up LAMPORTS]
+//!   card_tx fill BUYER CONFIG CARD_DATA_BASE64 ORDER_DATA_BASE64 LEG MIN_FEE JUPITER_JSON_FILE BLOCKHASH
+//!   card_tx tidy BUYER HOLDER NUMBER MINT TOKEN_PROGRAM BLOCKHASH
+//!   card_tx close-order SIGNER HOLDER NUMBER BLOCKHASH
 //!   card_tx withdraw HOLDER CONFIG NUMBER BPS SKIP_MASK BLOCKHASH [--make-accounts]
 //!   card_tx close HOLDER CONFIG NUMBER BLOCKHASH [--make-accounts] [--no-burn]
 //!   card_tx transfer HOLDER RECIPIENT CONFIG NUMBER MIN0 MIN1 MIN2 MIN3 MIN4 MIN5 MIN_PENDING BLOCKHASH [--pay LAMPORTS]
@@ -29,13 +34,21 @@
 //! second quote is the `second_quote` entry scripts/jupiter_route.py writes into the
 //! answer file, or the file named with `--second-quote`.
 //!
+//! `place-order` lets BUYER do the six buys, for at least MIN0 to MIN5 raw tokens, until
+//! EXPIRES_AT (unix time, at most a day away). WAIT0 to WAIT5 are the lamports waiting per
+//! leg once the pay-in is in; if the card then holds anything else it fails. With `--create` or `--top-up` the pay-in
+//! rides in front of it, so the holder signs once for everything. `fill` is the buyer's
+//! side: it takes the amount and the minimum from the order, refuses an order that names
+//! another buyer, pays less than MIN_FEE lamports for the leg or has nothing left on it, and holds the route to the same quote checks
+//! as `swap`. The minimum it checks is the higher of the order's and the route's own.
+//!
 //! `withdraw`, `close` and `transfer` need the account data of every Token-2022 mint
 //! they touch (`--mint`), to see a transfer hook or a pause. A mint with a hook also
 //! needs the hook's account list (`--hook-list`).
 //!
 //! Options:
 //!   --table ADDRESS=BASE64      a lookup table and its account data (repeatable)
-//!   --units N                   compute unit limit (default 400000; 800000 for withdraw and close, 1000000 for swap)
+//!   --units N                   compute unit limit (default 400000; 800000 for withdraw and close, 1000000 for swap and fill)
 //!   --price N                   micro-lamports per compute unit (default 0)
 //!   --mint ADDRESS=BASE64       a leg's mint account data (repeatable)
 //!   --hook-list MINT=BASE64     the data of that mint's hook list account (repeatable)
@@ -83,6 +96,8 @@ struct Opts {
     make_accounts: bool,
     burn: bool,
     pay: u64,
+    create: Option<u64>,
+    top_up: Option<u64>,
     mints: Vec<(Pubkey, Vec<u8>)>,
     hook_lists: Vec<(Pubkey, Vec<u8>)>,
     mint_check: bool,
@@ -132,6 +147,28 @@ fn hook_accounts(o: &Opts, legs: &Legs, holder: &Pubkey, n: u64, skip: u8) -> Ve
     out
 }
 
+/// Reads the Jupiter answer in `path` and holds it to the quote checks. `min_out` gives
+/// the least tokens the swap will accept.
+fn checked_route(o: &Opts, path: &str, n: u64, leg: usize, legs: &Legs, amount_in: u64, min_out: impl Fn(&Route) -> u64) -> Route {
+    let json = std::fs::read_to_string(path).unwrap_or_else(|e| die(format!("cannot read {path}: {e}")));
+    let route = route_from_jupiter_with(&json, n, leg, legs, o.unknown_pools).unwrap_or_else(|e| die(e));
+    // The minimum must not rest on the answer being executed alone.
+    let second: serde_json::Value = match &o.second_quote {
+        Some(f) => serde_json::from_str(&std::fs::read_to_string(f).unwrap_or_else(|e| die(format!("cannot read {f}: {e}")))).unwrap_or_else(|_| die("the second quote is not JSON")),
+        None => serde_json::from_str::<serde_json::Value>(&json).ok().and_then(|v| v.get("second_quote").cloned()).unwrap_or_else(|| {
+            die("no second quote: the answer file has no second_quote entry (scripts/jupiter_route.py writes one) and --second-quote was not given")
+        }),
+    };
+    let second = quote_from_json(&second).unwrap_or_else(|e| die(e));
+    check_quotes(&route, &second, leg, legs, amount_in, min_out(&route), &o.limits).unwrap_or_else(|e| die(e));
+    for t in &route.lookup_tables {
+        if !o.tables.iter().any(|(k, _)| k == t) {
+            eprintln!("card_tx: note: the route uses lookup table {t}; pass it with --table or the transaction may not fit");
+        }
+    }
+    route
+}
+
 fn emit(holder: &Pubkey, ixs: Vec<Instruction>, bh: &str, o: &Opts) {
     emit_for(holder, &[], ixs, bh, o)
 }
@@ -158,6 +195,8 @@ fn main() {
         make_accounts: false,
         burn: true,
         pay: 0,
+        create: None,
+        top_up: None,
         mints: vec![],
         hook_lists: vec![],
         mint_check: true,
@@ -186,6 +225,8 @@ fn main() {
             "--no-mint-check" => o.mint_check = false,
             "--allow-unknown-pools" => o.unknown_pools = true,
             "--pay" => o.pay = num(&it.next().unwrap_or_else(|| die("--pay needs a number"))),
+            "--create" => o.create = Some(num(&it.next().unwrap_or_else(|| die("--create needs a number of lamports")))),
+            "--top-up" => o.top_up = Some(num(&it.next().unwrap_or_else(|| die("--top-up needs a number of lamports")))),
             "--mint" | "--hook-list" => {
                 let v = it.next().unwrap_or_else(|| die(format!("{x} needs ADDRESS=BASE64")));
                 let (k, d) = v.split_once('=').unwrap_or_else(|| die(format!("{x} needs ADDRESS=BASE64")));
@@ -217,6 +258,7 @@ fn main() {
             });
             if let Some(h) = a.get(2) {
                 v["nft_token"] = nft_token(&key(h), n).to_string().into();
+                v["order"] = order(n, &key(h)).to_string().into();
             }
             println!("{v}");
         }
@@ -288,27 +330,82 @@ fn main() {
             if leg >= legs.mints.len() {
                 die("LEG is 0 to 5")
             }
-            let json = std::fs::read_to_string(&a[7]).unwrap_or_else(|e| die(format!("cannot read {}: {e}", a[7])));
-            let route = route_from_jupiter_with(&json, n, leg, &legs, o.unknown_pools).unwrap_or_else(|e| die(e));
             let (amount_in, min_out): (u64, u64) = (num(&a[5]), num(&a[6]));
-            // MIN_OUT must not rest on the answer being executed alone.
-            let second: serde_json::Value = match &o.second_quote {
-                Some(f) => serde_json::from_str(&std::fs::read_to_string(f).unwrap_or_else(|e| die(format!("cannot read {f}: {e}")))).unwrap_or_else(|_| die("the second quote is not JSON")),
-                None => serde_json::from_str::<serde_json::Value>(&json).ok().and_then(|v| v.get("second_quote").cloned()).unwrap_or_else(|| {
-                    die("no second quote: the answer file has no second_quote entry (scripts/jupiter_route.py writes one) and --second-quote was not given")
-                }),
-            };
-            let second = quote_from_json(&second).unwrap_or_else(|e| die(e));
-            check_quotes(&route, &second, leg, &legs, amount_in, min_out, &o.limits).unwrap_or_else(|e| die(e));
-            for t in &route.lookup_tables {
-                if !o.tables.iter().any(|(k, _)| k == t) {
-                    eprintln!("card_tx: note: the route uses lookup table {t}; pass it with --table or the transaction may not fit");
-                }
-            }
+            let route = checked_route(&o, &a[7], n, leg, &legs, amount_in, |_| min_out);
             if !units_given {
                 o.units = 1_000_000;
             }
             emit(&h, swap_leg_ixs(&h, n, leg, &legs, amount_in, min_out, &JUPITER, &route), &a[8], &o);
+        }
+        Some("read-order") => {
+            need(1);
+            let r = decode_order(&b64(&a[1])).unwrap_or_else(|e| die(e));
+            println!(
+                "{}",
+                serde_json::json!({
+                    "card": r.card.to_string(), "holder": r.holder.to_string(), "buyer": r.buyer.to_string(), "lamports": r.lamports,
+                    "min_out": r.min_out, "expires_at": r.expires_at, "fee_per_leg": r.fee_per_leg,
+                })
+            );
+        }
+        Some("place-order") => {
+            need(19);
+            let (h, c, n, buyer): (Pubkey, ConfigView, u64, Pubkey) = (key(&a[1]), cfg(&a[2]), num(&a[3]), key(&a[4]));
+            let lamports: [u64; 6] = std::array::from_fn(|i| num(&a[5 + i]));
+            let min_out: [u64; 6] = std::array::from_fn(|i| num(&a[11 + i]));
+            let mut ixs = vec![];
+            match (o.create, o.top_up) {
+                (Some(_), Some(_)) => die("--create or --top-up, not both"),
+                (Some(_), None) if n != c.next_number => die(format!("the next card is number {}, not {n}", c.next_number)),
+                (Some(l), None) => ixs.push(create_card_ix(&h, n, l)),
+                (None, Some(l)) => ixs.push(top_up_ix(&h, n, l)),
+                (None, None) => {}
+            }
+            if (0..6).any(|i| lamports[i] > 0 && min_out[i] == 0) {
+                die("every leg with SOL waiting needs a minimum over zero")
+            }
+            ixs.push(place_order_ix(&h, n, &buyer, lamports, min_out, num(&a[17]), num(&a[18])));
+            emit(&h, ixs, &a[19], &o);
+        }
+        Some("fill") => {
+            need(8);
+            let (buyer, legs, leg): (Pubkey, Legs, usize) = (key(&a[1]), cfg(&a[2]).legs, num(&a[5]));
+            let c = decode_card(&b64(&a[3])).unwrap_or_else(|e| die(e));
+            let r = decode_order(&b64(&a[4])).unwrap_or_else(|e| die(e));
+            if leg >= legs.mints.len() {
+                die("LEG is 0 to 5")
+            }
+            if r.card != card(c.number) {
+                die("the order is for another card")
+            }
+            if r.buyer != buyer {
+                die(format!("the order names {} as its buyer", r.buyer))
+            }
+            let min_fee: u64 = num(&a[6]);
+            if r.fee_per_leg < min_fee {
+                die(format!("the order pays {} lamports a leg, not {min_fee}", r.fee_per_leg))
+            }
+            let (amount_in, order_min) = r.fill(leg, c.pending[leg]).unwrap_or_else(|| die(format!("nothing is left to swap on leg {leg}")));
+            // The swap has to meet both minimums: the holder's, checked by the card
+            // program, and the one inside the route, checked by Jupiter.
+            let route = checked_route(&o, &a[7], c.number, leg, &legs, amount_in, |r| order_min.max(min_out_floor(r.quoted_out, r.quoted_out, r.slippage_bps as u64)));
+            if route.quoted_out < order_min {
+                die(format!("the route quotes {} and the order asks for at least {order_min}", route.quoted_out))
+            }
+            if !units_given {
+                o.units = 1_000_000;
+            }
+            emit(&buyer, fill_leg_ixs(&buyer, &r.holder, c.number, leg, min_fee, &legs, &JUPITER, &route), &a[8], &o);
+        }
+        Some("tidy") => {
+            need(6);
+            let buyer = key(&a[1]);
+            emit(&buyer, vec![tidy_ix(&buyer, &key(&a[2]), num(&a[3]), &key(&a[4]), &key(&a[5]))], &a[6], &o);
+        }
+        Some("close-order") => {
+            need(4);
+            let who = key(&a[1]);
+            emit(&who, vec![close_order_ix(&who, &key(&a[2]), num(&a[3]))], &a[4], &o);
         }
         Some("withdraw") => {
             need(6);
@@ -357,6 +454,6 @@ fn main() {
             ixs.push(transfer_card_ix(&h, &r, n, &legs, min_tokens, num(&a[11])));
             emit_for(&r, &[h], ixs, &a[12], &o);
         }
-        _ => die("commands: addresses, read-config, read-card, ask, create, top-up, deposit-sharp, swap, withdraw, close, transfer"),
+        _ => die("commands: addresses, read-config, read-card, ask, create, top-up, deposit-sharp, swap, read-order, place-order, fill, tidy, close-order, withdraw, close, transfer"),
     }
 }

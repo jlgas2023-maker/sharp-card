@@ -8,6 +8,7 @@ AGENT = {"User-Agent": "sharp-launch/1.0"}
 ABC = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 TOKEN = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+LOADER = "BPFLoaderUpgradeab1e11111111111111111111111"
 
 
 def http(url, body=None):
@@ -39,6 +40,30 @@ def raw(s):
         n = n * 58 + ABC.index(c)
     lead = len(s) - len(s.lstrip("1"))
     return b"\0" * lead + n.to_bytes((n.bit_length() + 7) // 8, "big")
+
+
+def b58(b):
+    """bytes -> base58"""
+    n, s = int.from_bytes(b, "big"), ""
+    while n:
+        n, r = divmod(n, 58)
+        s = ABC[r] + s
+    return "1" * (len(b) - len(b.lstrip(b"\0"))) + s
+
+
+def program_data(program):
+    """The account that holds a program's code: (address, slot of the last deploy or
+    upgrade, upgrade authority or "none", bytes in it, lamports in it)."""
+    v = acct(program)
+    p = base64.b64decode(v[2]) if v else b""
+    if not v or v[0] != LOADER or len(p) != 36 or p[:4] != b"\2\0\0\0":
+        sys.exit(f"{program} is not an upgradeable program")
+    at = b58(p[4:36])
+    v = acct(at)
+    d = base64.b64decode(v[2]) if v else b""
+    if not v or v[0] != LOADER or len(d) < 45 or d[:4] != b"\3\0\0\0":
+        sys.exit(f"{at} is not a program data account")
+    return at, int.from_bytes(d[4:12], "little"), b58(d[13:45]) if d[12] == 1 else "none", len(d), v[1]
 
 
 def t22_symbol(data):
@@ -102,39 +127,66 @@ def mints(addrs, symbols):
             sys.exit(f"leg {i} should be {want}")
 
 
+# The card program's instructions that count for `test_card`, and where the card stands
+# in each one's account list.
+CARD_AT = {"create_card": 2, "place_order": 1, "fill_leg": 2, "swap_leg": 1, "withdraw": 1, "close_card": 1}
+
+
 def test_card(program, card):
-    """Reads every transaction that names the card and checks it was made, bought all six
-    tokens, paid everything out and was closed."""
-    kinds = {hashlib.sha256(b"global:" + n.encode()).digest()[:8]: n for n in ("create_card", "swap_leg", "withdraw", "close_card")}
-    done, legs, out = {}, set(), []
+    """Reads every transaction that names the card and checks that, on the program as it
+    is now (after its last upgrade), the card was made, had an order placed, had all six
+    tokens bought through orders, then paid everything out and was closed. One
+    transaction may hold several of these."""
+    kinds = {hashlib.sha256(b"global:" + n.encode()).digest()[:8]: n for n in CARD_AT}
+    since = program_data(program)[1]
+    done, legs, by_hand, old, out = {}, set(), set(), 0, []
     sigs = rpc("getSignaturesForAddress", [card, {"limit": 1000, "commitment": "finalized"}])
     for s in reversed(sigs):
         if s.get("err"):
             continue
+        # Code goes live in the slot after the one it is deployed in.
+        if s["slot"] <= since:
+            old += 1
+            continue
         t = rpc("getTransaction", [s["signature"], {"encoding": "json", "commitment": "finalized", "maxSupportedTransactionVersion": 0}])
         if t is None:
             sys.exit(f"the node no longer has {s['signature']}; use another RPC")
-        m = t["transaction"]["message"]
+        m, more = t["transaction"]["message"], (t.get("meta") or {}).get("loadedAddresses") or {}
+        keys = m["accountKeys"] + more.get("writable", []) + more.get("readonly", [])
         for ix in m["instructions"]:
-            if m["accountKeys"][ix["programIdIndex"]] != program:
+            if keys[ix["programIdIndex"]] != program:
                 continue
             data = raw(ix["data"])
             kind = kinds.get(data[:8])
-            if kind == "swap_leg":
+            if kind is None or keys[ix["accounts"][CARD_AT[kind]]] != card:
+                continue  # something else, or another card's
+            note = ""
+            if kind == "fill_leg":
                 legs.add(data[8])
-            if kind == "withdraw" and data[8:11] != (10_000).to_bytes(2, "little") + b"\0":
-                kind = None  # a part, or with a token skipped
-            if kind:
-                done[kind] = s["signature"]
-                out.append(f"  {kind}{' leg ' + str(data[8]) if kind == 'swap_leg' else ''}: {s['signature']}")
+                note = f" leg {data[8]}"
+            elif kind == "swap_leg":
+                by_hand.add(data[8])
+                note = f" leg {data[8]} (bought by the holder, does not count)"
+            elif kind == "withdraw" and (data[8:11] != (10_000).to_bytes(2, "little") + b"\0" or legs != set(range(6))):
+                continue  # a part, or with a token skipped, or before everything was bought
+            done[kind] = s["signature"]
+            out.append(f"  {kind}{note}: {s['signature']}")
         time.sleep(0.3)
     print("\n".join(out))
-    for kind, what in (("create_card", "no pay-in"), ("withdraw", "no withdrawal of everything"), ("close_card", "not closed")):
+    if old:
+        print(f"  ({old} transactions from before the last upgrade are not counted)")
+    after = " since the program was last upgraded"
+    if "create_card" not in done:
+        sys.exit("the chain shows no new card and pay-in here" + after)
+    if "place_order" not in done:
+        sys.exit("the chain shows no order for this card" + after + ". The test card must be bought the one-signature way")
+    if legs != set(range(6)):
+        hand = f". Legs {sorted(by_hand)} were bought by the holder, which does not test the order" if by_hand else ""
+        sys.exit(f"the chain shows {len(legs)} of the 6 tokens bought through the order (legs {sorted(legs)}){hand}")
+    for kind, what in (("withdraw", "no withdrawal of everything after the six purchases"), ("close_card", "not closed")):
         if kind not in done:
             sys.exit(f"the chain shows {what} for this card")
-    if legs != set(range(6)):
-        sys.exit(f"the chain shows purchases for {len(legs)} of the 6 tokens (legs {sorted(legs)})")
-    print("the chain shows a pay-in, a purchase of each of the six tokens, a withdrawal of everything and the close")
+    print("the chain shows, on the program as it is now: a pay-in, an order, all six tokens bought through it, a withdrawal of everything and the close")
 
 
 def main():
@@ -156,6 +208,8 @@ def main():
         collection(*a)
     elif cmd == "mints":  # ADDR,... SYMBOL,...
         mints(a[0].split(","), a[1].split(","))
+    elif cmd == "program-data":  # PROGRAM -> ADDRESS DEPLOY_SLOT AUTHORITY BYTES LAMPORTS
+        print(*program_data(a[0]))
     elif cmd == "test-card":  # PROGRAM CARD
         test_card(*a)
     elif cmd == "source":  # REPO COMMIT PROGRAM_ID

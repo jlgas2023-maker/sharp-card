@@ -28,6 +28,8 @@ PROGRAM_KEY=launch/program-keypair.json
 # A throwaway key for the temporary account the deploy uploads into. Keeping it means a
 # deploy that stops half way is carried on, not started again with a second deposit.
 BUFFER_KEY=launch/deploy-buffer.json
+# The same for the upgrade (step 6). Its own key: the first one was used up by the deploy.
+UPGRADE_BUFFER_KEY=launch/upgrade-buffer.json
 STATE=launch/state.env
 VERIFIED_ENV=launch/verified-build.env
 MAINNET_GENESIS=5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d
@@ -93,15 +95,23 @@ verified_build() {
   command -v solana-verify >/dev/null || die "solana-verify is not installed (cargo install solana-verify)"
 }
 deployed() { [ "$(chain acct "$PROGRAM_ID")" != MISSING ]; }
+# onchain_hash [HASH]: prints the hash of the program on chain, or nothing if it cannot be
+# read. With HASH it keeps asking for up to two minutes until the chain shows that one:
+# finalized data is about 15 seconds behind, so right after an upgrade it is the old one.
+onchain_hash() {
+  # The tool's notes about retries go to the same place as the hash, hence the last line only.
+  local h="" got="" i tries=10
+  [ -z "${1:-}" ] || tries=30
+  for ((i = 0; i < tries; i++)); do
+    h=$(solana-verify get-program-hash -u "$RPC" "$PROGRAM_ID" 2>/dev/null | tail -n 1) || h=""
+    if [[ "$h" =~ ^[0-9a-f]{64}$ ]]; then got="$h"; [ "$h" != "${1:-$h}" ] || break; fi
+    sleep 4
+  done
+  echo "$got"
+}
 # onchain_matches_build: stops unless the program on chain is byte for byte the recorded build
 onchain_matches_build() {
-  # It reads finalized data, so right after a deploy it needs about 15 seconds. Its
-  # notes about retries go to the same place as the hash, hence the last line only.
-  local h="" i
-  for i in 1 2 3 4 5 6 7 8 9 10; do
-    h=$(solana-verify get-program-hash -u "$RPC" "$PROGRAM_ID" 2>/dev/null | tail -n 1) && [[ "$h" =~ ^[0-9a-f]{64}$ ]] && break
-    h=""; sleep 4
-  done
+  local h; h=$(onchain_hash)
   [ -n "$h" ] || die "could not read the program's hash from the chain. Run this step again."
   [ "$h" = "$VERIFIED_HASH" ] || die "the program on chain has hash $h, the recorded verified build is $VERIFIED_HASH"
 }

@@ -377,3 +377,99 @@ fn a_sharp_deposit_is_one_holder_signature() {
     // Zero is refused before anything is built.
     assert!(run(&["deposit-sharp", &hs, &cfg, "1", "0", BLOCKHASH]).unwrap_err().contains("over zero"));
 }
+
+fn b64_account<T: anchor_lang::AccountSerialize>(a: &T) -> String {
+    let mut d = vec![];
+    a.try_serialize(&mut d).unwrap();
+    b64(&d)
+}
+
+#[test]
+fn one_signature_pays_in_and_places_the_order() {
+    let (h, b) = (Pubkey::new_unique(), Pubkey::new_unique());
+    let (hs, bs, cfg) = (h.to_string(), b.to_string(), config_b64());
+    let next = decode_config(&base64::engine::general_purpose::STANDARD.decode(&cfg).unwrap()).unwrap().next_number.to_string();
+    let args = |n: &str, min5: &str, extra: &[&str]| -> Vec<String> {
+        let mut v: Vec<String> = ["place-order", &hs, &cfg, n, &bs, "160", "161", "162", "163", "164", "200", "1", "2", "3", "4", "5", min5, "1800000000", "3000000", BLOCKHASH].iter().map(|s| s.to_string()).collect();
+        v.extend(extra.iter().map(|s| s.to_string()));
+        v
+    };
+    let go = |v: Vec<String>| run(&v.iter().map(|s| s.as_str()).collect::<Vec<_>>());
+    let v = go(args(&next, "6", &["--create", "1000000000"])).unwrap();
+    let (ixs, signers, keys) = card_ixs(&v);
+    assert_eq!((ixs.len(), signers, keys[0]), (2, 1, h));
+    assert_eq!(ixs[0].0, sharp_card::instruction::CreateCard::DISCRIMINATOR.to_vec());
+    assert_eq!(ixs[1].0, sharp_card::instruction::PlaceOrder::DISCRIMINATOR.to_vec());
+    let mut want = b.to_bytes().to_vec();
+    for m in [160, 161, 162, 163, 164, 200, 1, 2, 3, 4, 5, 6u64] {
+        want.extend(m.to_le_bytes());
+    }
+    want.extend(1_800_000_000i64.to_le_bytes());
+    want.extend(3_000_000u64.to_le_bytes());
+    assert_eq!(ixs[1].1, want);
+    println!("create + place_order: {} bytes, {} accounts", v["bytes"], v["accounts"]);
+    let v = go(args("1", "6", &["--top-up", "1000000000"])).unwrap();
+    let (ixs, _, _) = card_ixs(&v);
+    assert_eq!(ixs[0].0, sharp_card::instruction::TopUp::DISCRIMINATOR.to_vec());
+    println!("top_up + place_order: {} bytes, {} accounts", v["bytes"], v["accounts"]);
+    let v = go(args("1", "6", &[])).unwrap();
+    assert_eq!(card_ixs(&v).0.len(), 1);
+    println!("place_order: {} bytes, {} accounts", v["bytes"], v["accounts"]);
+    // The wrong next number, a missing minimum, two pay-ins.
+    assert!(go(args("999", "6", &["--create", "1000000000"])).unwrap_err().contains("next card"));
+    assert!(go(args("1", "0", &["--top-up", "1000000000"])).unwrap_err().contains("over zero"));
+    assert!(go(args(&next, "6", &["--create", "1", "--top-up", "1"])).unwrap_err().contains("not both"));
+}
+
+#[test]
+fn the_buyer_fills_a_leg_of_the_order() {
+    let mut l = legs();
+    l.mints[5] = "96GQHCU6vBhgqzpv3ceYH1rdGMQFmJg6KwdSBimKgTWb".parse().unwrap();
+    let cfg = config_for(&l);
+    let (h, b) = (Pubkey::new_unique(), Pubkey::new_unique());
+    let saved = format!("{}/tests/fixtures/route_sharp.json", env!("CARGO_MANIFEST_DIR"));
+    let answer: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&saved).unwrap()).unwrap();
+    let floor: u64 = answer["quote"]["otherAmountThreshold"].as_str().unwrap().parse().unwrap();
+    let c = |pending: u64| {
+        b64_account(&sharp_card::Card { number: 1, nft_mint: nft_mint(1), bump: 1, amounts: [0; 6], pending: [0, 0, 0, 0, 0, pending], spent: [0; 6], paid_in: 1, refunded: 0, created_at: 1 })
+    };
+    let o = |number: u64, lamports: u64, min: u64| {
+        b64_account(&sharp_card::Order { card: card(number), holder: h, buyer: b, lamports: [0, 0, 0, 0, 0, lamports], min_out: [0, 0, 0, 0, 0, min], expires_at: 1_800_000_000, fee_per_leg: 3_000_000, bump: 1 })
+    };
+    let (bs, hs) = (b.to_string(), h.to_string());
+    let v = run(&["fill", &bs, &cfg, &c(200_000_000), &o(1, 200_000_000, floor), "5", "3000000", &saved, BLOCKHASH]).unwrap();
+    let (ixs, signers, keys) = card_ixs(&v);
+    assert_eq!((ixs.len(), signers, keys[0]), (1, 1, b));
+    assert_eq!(ixs[0].0, sharp_card::instruction::FillLeg::DISCRIMINATOR.to_vec());
+    assert_eq!(ixs[0].1[..9], [&[5u8][..], &3_000_000u64.to_le_bytes()].concat());
+    assert!(keys.contains(&order(1, &h)) && !keys.contains(&h));
+    println!("fill, SHARP leg: {} bytes, {} accounts", v["bytes"], v["accounts"]);
+    // An order for less than the route's own floor is still held to the floor, and passes.
+    run(&["fill", &bs, &cfg, &c(200_000_000), &o(1, 200_000_000, 1), "5", "3000000", &saved, BLOCKHASH]).unwrap();
+    // More than the route brings; another amount; another buyer, card or leg.
+    let no = |a: &[&str], want: &str| {
+        let e = run(a).unwrap_err();
+        assert!(e.contains(want), "{e}");
+    };
+    no(&["fill", &bs, &cfg, &c(200_000_000), &o(1, 200_000_000, floor * 2), "5", "3000000", &saved, BLOCKHASH], "asks for at least");
+    assert!(run(&["fill", &bs, &cfg, &c(100_000_000), &o(1, 200_000_000, floor), "5", "3000000", &saved, BLOCKHASH]).is_err());
+    no(&["fill", &hs, &cfg, &c(200_000_000), &o(1, 200_000_000, floor), "5", "3000000", &saved, BLOCKHASH], "as its buyer");
+    no(&["fill", &bs, &cfg, &c(200_000_000), &o(1, 200_000_000, floor), "5", "3000001", &saved, BLOCKHASH], "a leg, not");
+    no(&["fill", &bs, &cfg, &c(200_000_000), &o(2, 200_000_000, floor), "5", "3000000", &saved, BLOCKHASH], "another card");
+    no(&["fill", &bs, &cfg, &c(200_000_000), &o(1, 200_000_000, floor), "4", "3000000", &saved, BLOCKHASH], "nothing is left");
+    no(&["fill", &bs, &cfg, &c(200_000_000), &o(1, 200_000_000, floor), "6", "3000000", &saved, BLOCKHASH], "0 to 5");
+    let v = run(&["read-order", &o(1, 200_000_000, 9)]).unwrap();
+    assert_eq!((v["buyer"].as_str().unwrap(), v["holder"].as_str().unwrap(), v["min_out"][5].as_u64()), (bs.as_str(), hs.as_str(), Some(9)));
+    assert!(run(&["read-order", &c(1)]).is_err());
+
+    // The clean-up commands: one signature each, the signer paying.
+    let v = run(&["close-order", &bs, &hs, "1", BLOCKHASH]).unwrap();
+    let (ixs, signers, keys) = card_ixs(&v);
+    assert_eq!((signers, keys[0]), (1, b));
+    assert!(keys.contains(&h));
+    assert_eq!(ixs[0].0, sharp_card::instruction::CloseOrder::DISCRIMINATOR.to_vec());
+    let v = run(&["tidy", &bs, &hs, "1", &l.mints[0].to_string(), &TOKEN_2022.to_string(), BLOCKHASH]).unwrap();
+    let (ixs, _, keys) = card_ixs(&v);
+    assert_eq!(ixs[0].0, sharp_card::instruction::Tidy::DISCRIMINATOR.to_vec());
+    assert!(keys.contains(&ata(&card(1), &l.mints[0], &TOKEN_2022)));
+}

@@ -9,7 +9,34 @@ Program id: `GArX3Y4sU1g5iyBiNXsAC9hUYCDaMn7ZPUTRYSqzAWLG`
 
 ## Changes
 
-### Latest (the real program id)
+### Latest (one signature)
+
+Four new instructions and one new account. A holder signs one transaction, the pay-in and
+an order, and a buyer named in the order does the six swaps. Every older instruction has
+the same accounts, data and codes as before, and cards made before the upgrade work
+unchanged. None of this is on chain until `launch/6_upgrade.sh` has been run; before that
+these instructions fail with 101 (unknown instruction).
+
+- New instructions `place_order`, `fill_leg`, `tidy`, `close_order`. See "Instructions".
+- New account `Order`, 217 bytes, the same length as a card. Tell them apart by the first
+  8 bytes, never by length. See "Order account".
+- New event `OrderPlaced`. New errors 26 to 31.
+- An order works only while its placer holds the card, and for at most a day. It can work
+  again if the card comes back to that wallet within that time.
+- **What an order does not protect against.** The buyer chooses the route in `fill_leg`,
+  so only the checks on chain protect the holder. A hostile buyer can keep anything above
+  the signed minimum. Set `min_out` from a fresh quote.
+- `place_order` states the lamports waiting in each leg as they will be after the pay-in in
+  front of it. If the card then holds anything else it fails with `OrderChanged` (6030) and
+  the pay-in is undone with it. Read the card again, check whether an earlier try landed,
+  and rebuild.
+- Client: `place_order_ix`, `fill_leg_ix`, `fill_leg_ixs`, `tidy_ix`, `close_order_ix`, the
+  order's address and its decoder. `card_tx` has `read-order`, `place-order`, `fill`,
+  `tidy` and `close-order`, and `addresses` prints the order's address when it is given a
+  holder.
+- The program is 473,064 bytes built locally (424,056 before).
+
+### Before that (the real program id)
 
 - The program id is now the one that will be deployed (above). Every address derived
   from it changed: the config, the collection and all card and NFT addresses. Anything
@@ -245,6 +272,7 @@ card number as 8 bytes, little endian.
 | Card's NFT mint | `"nft"`, number |
 | Metadata (Metaplex program) | `"metadata"`, Metaplex id, mint |
 | Master edition (Metaplex program) | `"metadata"`, Metaplex id, mint, `"edition"` |
+| Order | `"order"`, card address, address of the wallet that placed it. One per card and wallet |
 | Card's account for leg i | associated token account of (card, mint i, token program i) |
 | Card's wrapped SOL account | associated token account of (card, wrapped SOL mint, Token program). Exists only inside a swap. |
 | Holder's NFT account | a Token program account of the holder holding 1 of the NFT mint, in the locked state. `create_card` and `transfer_card` always use the associated one |
@@ -276,6 +304,23 @@ account, or tokens frozen or taken by an issuer, show only after someone calls `
 legs 3 and 5.
 
 A closed card's account no longer exists.
+
+## Order account (217 bytes)
+
+| Offset | Size | Field | Meaning |
+|---|---|---|---|
+| 0 | 8 | discriminator | `86addfb94d561c33` |
+| 8 | 32 | `card` | the card's address |
+| 40 | 32 | `holder` | the wallet that placed it |
+| 72 | 32 | `buyer` | the only wallet that can fill it |
+| 104 | 6 x 8 | `lamports` u64 | SOL to swap, per leg. 0 = filled, or nothing was ordered |
+| 152 | 6 x 8 | `min_out` u64 | least raw tokens for all of that leg's `lamports` |
+| 200 | 8 | `expires_at` i64 | unix seconds. No fill at or after this time |
+| 208 | 8 | `fee_per_leg` u64 | lamports the buyer gets per filled leg |
+| 216 | 1 | `bump` | |
+
+The account also holds the fees not paid out yet, on top of its rent. A closed order's
+account no longer exists. A filled leg shows only as `lamports` 0; `min_out` stays.
 
 ## Config account
 
@@ -377,6 +422,53 @@ instruction). If the route names the address of another of the card's leg accoun
 that account must exist first as well (`BadAccounts`), and the swap must leave it
 exactly as it was (`CardTampered`). `amount_in` may be less than the leg's waiting SOL. SOL the route does
 not use stays waiting.
+
+### place_order(buyer: pubkey, lamports: [u64; 6], min_out: [u64; 6], expires_at: i64, fee_per_leg: u64)
+`holder (signer, writable), card, nft_token, config, order (writable), system_program`.
+152 bytes of data with the discriminator. No token moves.
+Goes behind `create_card` or `top_up` in the same transaction, or alone on a card with
+waiting SOL.
+- `lamports` must equal the card's `pending`, leg by leg (`OrderChanged`). At least one leg
+  must be over zero (`NotOwed`).
+- `min_out` must be over zero for every leg that has lamports (`ZeroAmount`).
+- `expires_at` must be in the future and at most 86,400 seconds away by the chain's clock
+  (`BadExpiry`). Leave a margin; the chain's clock can lag.
+- The holder pays the order's rent and `fee_per_leg` for each leg that has lamports.
+- One order per card and wallet. If one is open the instruction fails (the account already
+  exists). To replace it put `close_order` in front, in the same transaction.
+
+### fill_leg(leg: u8, min_fee: u64, swap_data: bytes)
+`buyer (signer, writable), order (writable), card (writable), nft_token, config, wsol_mint,
+card_wsol (writable), leg_account (writable), token_program, associated_token_program,
+system_program, swap_program`, then the route's accounts as in `swap_leg`.
+Data: discriminator, `leg` (byte 8), `min_fee` (8 bytes), `swap_data` (u32 length, then
+bytes). `nft_token` is the placer's token account for the card's NFT; the placer does not
+sign.
+Swaps all of the leg's SOL in the order in one go, with the same checks as `swap_leg`. The
+amount is the smaller of the order's `lamports` and the card's `pending` for that leg; if
+it is the card's, the minimum shrinks in proportion, rounded up. Build the route for that
+exact amount. The leg is then marked filled and `fee_per_leg` goes to the buyer.
+`min_fee` protects the buyer: the holder can replace the order with one that pays less
+while a fill is on its way. It fails with `FeeTooLow` if the order's fee is under `min_fee`.
+Fails with `NotBuyer`, `NotHolder` (the placer does not hold the card), `NftNotLocked`,
+`OrderExpired`, `NotOwed` (filled already, or nothing waiting), `MinOut`, and the other
+codes of `swap_leg`.
+
+### tidy()
+`buyer (signer, writable), order, card, nft_token, config, stray (writable), stray_program`.
+Closes an empty token account of the card that a route made for an in-between token. Its
+rent goes to the buyer, whoever paid it. It is refused for a leg account and for wrapped
+SOL (`BadAccounts`), and it needs the same buyer, holder, lock and end time as `fill_leg`.
+It works straight after the last fill, in the same transaction, and must come before
+`close_order`.
+If the account has tokens in it, or more SOL than its rent, the instruction succeeds and
+touches nothing. The account then stays the card's until the holder calls `sweep`.
+
+### close_order()
+`signer (signer), order (writable), holder (writable)`. `holder` is the wallet in the order.
+The placer can call it at any time. Anyone can once every leg is filled or the order has
+expired; before that it fails with `OrderStillOpen`. Rent and unused fees go to `holder`.
+The card does not have to exist any more.
 
 ### withdraw(bps: u16, skip_mask: u8)
 `holder (signer, writable), card, nft_token, config, token_program`, then for each leg
@@ -497,7 +589,9 @@ others) cannot receive a card.
 `SharpDeposited {number, amount, held}`,
 `LegSwapped {number, leg, lamports, tokens}`,
 `Withdrawn {number, bps, tokens[6], lamports}`, `CardClosed {number, lamports}`,
-`CardTransferred {number, from, to}`.
+`CardTransferred {number, from, to}`,
+`OrderPlaced {number, buyer, lamports[6], min_out[6], expires_at}`. A fill emits `LegSwapped`,
+the same as a swap by the holder.
 
 ## Discriminators
 
@@ -516,6 +610,10 @@ First 8 bytes of the instruction data (sha256 of `global:` + name).
 | sync | `04db28a4159dbd58` |
 | check_card | `935bc7abb1fee0a2` |
 | transfer_card | `3a484fee68ee40e0` |
+| place_order | `33c29baf6d82606a` |
+| fill_leg | `4c8abdd4a12e31cf` |
+| tidy | `325b7ab4ccc0a90d` |
+| close_order | `5a67d11c073fa804` |
 
 ## Errors (custom code = 6000 + n)
 
@@ -527,7 +625,11 @@ First 8 bytes of the instruction data (sha256 of `global:` + name).
 21 LegFrozen (a leg account that holds tokens is frozen), 22 BadRecipient,
 23 WrongCard, 24 NotLastInstruction (`transfer_card` was not the last instruction of
 the transaction, or was called by another program), 25 NotYourTokens (the SHARP
-account named in `deposit_sharp` is not owned by the signer).
+account named in `deposit_sharp` is not owned by the signer), 26 BadExpiry (an order's end
+time is not within the next day), 27 OrderExpired, 28 NotBuyer (the signer is not the
+order's buyer), 29 OrderStillOpen (only its placer can close it now), 30 OrderChanged (the
+card's waiting SOL is not what the order was signed for), 31 FeeTooLow (the order pays the
+buyer less than `min_fee`).
 
 Token-2022 errors the page will meet: 17 account frozen, 67 mint paused. Offer the
 holder a withdrawal that skips that leg.
@@ -537,7 +639,8 @@ holder a withdrawal that skips that leg.
 `tools/card_client` (Rust) builds version 0 transactions with empty signature
 slots. `card_tx` prints them as JSON `{transaction, bytes, accounts, signers}` with
 the transaction in base64, the number of accounts it names, and the signers in
-signature order (one, the holder, except for `transfer`: recipient then holder).
+signature order (one, the holder, except for `transfer`: recipient then holder, and for
+`fill` and `tidy`: the buyer).
 Neither touches the network: the page reads the config account, the mint accounts,
 a recent blockhash and any lookup tables itself and passes them in.
 
@@ -550,6 +653,11 @@ card_tx top-up HOLDER NUMBER LAMPORTS BLOCKHASH
 card_tx deposit-sharp HOLDER CONFIG NUMBER AMOUNT BLOCKHASH [--from TOKEN_ACCOUNT]
 card_tx ask CONFIG NUMBER LEG
 card_tx swap HOLDER CONFIG NUMBER LEG AMOUNT_IN MIN_OUT JUPITER_JSON BLOCKHASH --table ADDRESS=BASE64 ...
+card_tx read-order ORDER_BASE64
+card_tx place-order HOLDER CONFIG NUMBER BUYER WAIT0 .. WAIT5 MIN0 .. MIN5 EXPIRES_AT FEE_PER_LEG BLOCKHASH [--create LAMPORTS | --top-up LAMPORTS]
+card_tx fill BUYER CONFIG CARD_BASE64 ORDER_BASE64 LEG MIN_FEE JUPITER_JSON BLOCKHASH --table ADDRESS=BASE64 ...
+card_tx tidy BUYER HOLDER NUMBER MINT TOKEN_PROGRAM BLOCKHASH
+card_tx close-order SIGNER HOLDER NUMBER BLOCKHASH
 card_tx withdraw HOLDER CONFIG NUMBER BPS SKIP_MASK BLOCKHASH [--make-accounts]
 card_tx close HOLDER CONFIG NUMBER BLOCKHASH [--make-accounts] [--no-burn]
 card_tx transfer HOLDER RECIPIENT CONFIG NUMBER MIN0 MIN1 MIN2 MIN3 MIN4 MIN5 MIN_PENDING BLOCKHASH [--pay LAMPORTS]
@@ -559,6 +667,11 @@ Options: `--table ADDRESS=BASE64`, `--units N`, `--price N`, `--mint ADDRESS=BAS
 `--hook-list MINT=BASE64`, `--no-mint-check`, `--from ADDRESS`, `--second-quote FILE`,
 `--tolerance-bps N` (default 100), `--max-slippage-bps N` (default 300). An option
 it does not know stops it.
+
+`WAIT0` to `WAIT5` are the lamports waiting per leg once the pay-in in front is in. `fill`
+takes the amount and the minimum from the card and the order, and makes the same route and
+quote checks as `swap`. The minimum it checks the route against is the higher of the
+order's and the route's own.
 
 A transaction that names more than 64 accounts (the network's limit), counting each
 address once, is refused.
@@ -663,6 +776,10 @@ accounts.
 | top_up | 372 | 344 | 7 |
 | deposit_sharp | 471 | 412 | 10 |
 | card's SHARP account + deposit_sharp | 545 | 455 | 12 |
+| place_order | 530 | | 8 |
+| create_card + place_order | 851 | | 17 |
+| top_up + place_order | 554 | | 8 |
+| fill_leg, SHARP leg (saved live answer) | 921 | | 22 |
 | payment + transfer_card (two signatures) | 963 | 873 | 21 |
 | withdraw | 994 | 749 | 26 |
 | six wallet accounts + withdraw | 1,118 | 842 | 28 |
@@ -679,4 +796,4 @@ creation in front); withdraw 100% + close 265,106; the same with
 `burn_nft = false` 140,377. `swap_leg` with the test route 145,710 (124,593 before
 the check of the other leg addresses). The figures move by a few thousand from run
 to run with the addresses involved. `card_tx` asks for 400,000 by default,
-800,000 for `withdraw` and `close`, 1,000,000 for `swap`.
+800,000 for `withdraw` and `close`, 1,000,000 for `swap` and `fill`.

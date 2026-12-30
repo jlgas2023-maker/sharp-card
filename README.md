@@ -8,10 +8,14 @@ bought, plus any SHARP its holder chose to add from their own wallet. There is n
 card. The NFT is locked in the holder's wallet: it can only change hands through this
 program's `transfer_card`, which checks what the card holds at that moment.
 
-**Status on 2026-12-29: not deployed yet.** The program has been built and tested
-locally only, and no card exists. Its program id will be
-`GArX3Y4sU1g5iyBiNXsAC9hUYCDaMn7ZPUTRYSqzAWLG`. Look that address up in an explorer
-to see whether it is live and whether it still has an upgrade authority.
+**Status on 2026-12-29: live on Solana mainnet, and it can still be replaced.** Its
+program id is `GArX3Y4sU1g5iyBiNXsAC9hUYCDaMn7ZPUTRYSqzAWLG` and its upgrade authority is
+the wallet that deployed it. The build on chain that day is the first one (hash
+`eb8718598a086a77201b313f4de4ee9de0fe7a8d79189e4d87d017d1ee8d25e5`). It does not have
+`place_order`, `fill_leg`, `tidy` and `close_order`, described below. They arrive with
+`launch/6_upgrade.sh`, which had not been run when this was written. Compare the hash on
+chain with `launch/verified-build.env` to see which build is live, and look the address up
+in an explorer to see whether it still has an upgrade authority.
 
 ## What a holder should know first
 
@@ -28,9 +32,14 @@ to see whether it is live and whether it still has an upgrade authority.
   no recovery if that wallet is lost or its key is stolen.
 - **A card cannot be sold on a general marketplace.** It moves only through this
   program's `transfer_card`, signed by both sides.
-- **Buying takes six more signatures after a pay-in.** Until each is signed, that part
-  of the card is still SOL. A swap can fail when the price moves; the SOL then stays in
-  the card and can be swapped again or withdrawn.
+- **Buying is a separate step after a pay-in.** The holder can sign the six swaps one by
+  one, or sign once: the pay-in and an order go in one transaction, and a buyer named in
+  the order does the six swaps. Until a swap lands, that part of the card is still SOL. A
+  swap can fail when the price moves; the SOL then stays in the card and can be swapped
+  again or withdrawn.
+- **An order trusts its buyer for everything above the signed minimum.** The buyer picks
+  the route. A hostile buyer can keep anything above the minimum the holder signed for
+  each leg. The program guarantees the minimum and nothing more.
 - **Some costs do not come back:** a 0.01 SOL Metaplex fee per card, a small account
   that cannot be closed, network fees and what the pools charge on each swap.
 - The rest is under "What the stock tokens can do", "What this depends on" and "Known
@@ -44,6 +53,10 @@ to see whether it is live and whether it still has an upgrade authority.
 | Add SOL later, same split | `top_up` | the NFT holder |
 | Add SHARP the holder already owns to the card's SHARP leg | `deposit_sharp` | the NFT holder |
 | Buy one leg's token with that leg's waiting SOL | `swap_leg` | the NFT holder |
+| Let a named buyer do the six buys, within stated minimums | `place_order` | the NFT holder |
+| Buy one leg of an order | `fill_leg` | the buyer named in the order |
+| Close an empty in-between token account of the card | `tidy` | the buyer named in the order |
+| Close an order | `close_order` | the wallet that placed it at any time; anyone once it is filled or expired |
 | Take out any percent of everything, in kind | `withdraw` | the NFT holder |
 | Close an emptied card and burn the NFT | `close_card` | the NFT holder |
 | Hand the card to someone else | `transfer_card` | the NFT holder and the recipient |
@@ -55,17 +68,42 @@ to see whether it is live and whether it still has an upgrade authority.
 mints and the metadata base address and makes the collection. There is no setter for
 any of it afterwards.
 
-There is no fee, no admin withdrawal, no pause and no admin key in the program. The
+The program takes no fee (an order's fee is set by the holder and goes to its buyer). It has no admin withdrawal, no pause and no admin key. The
 one standing power is the program upgrade authority, which can replace the whole
 program until it is given up. `initialize` must run before it is given up.
 
 ## Design choices
 
-**Buying is done by the holder, one leg at a time.** A pay-in only moves SOL into the
-card account and records how much each leg is owed. The holder then signs one swap per
-leg, with a minimum output they choose. Nobody else can trade a card's SOL. SOL that
+**Buying is done one leg at a time, by the holder or by a buyer the holder names.** A
+pay-in only moves SOL into the card account and records how much each leg is owed. The
+holder then signs one swap per leg, or places an order. Either way each leg has a minimum
+output that the holder signed. Nobody else can trade a card's SOL. SOL that
 has not been swapped yet leaves through `withdraw` in the same percent as everything
 else, and all of it leaves at `close_card`, so it cannot get stuck.
+
+**An order is one signature for the whole buy.** `place_order` rides behind `create_card`
+or `top_up` in the same transaction. It names one buyer, the SOL waiting in each leg, the
+least of each token the holder accepts for it, an end time and a fee per leg.
+
+- It fails with `OrderChanged` if the card's waiting SOL is not exactly what the holder
+  signed for. Without that, two copies of a retried pay-in could both land and one minimum
+  would then cover twice the SOL.
+- It works only while its placer holds the card, and for at most a day. If the card is
+  handed over it stops working. If the card comes back to that wallet within that time it
+  works again. Close the order before handing a card over if that is not wanted.
+- The buyer can do one thing with the card's SOL: swap an ordered leg, once, into that
+  leg's token, inside the card. The route is chosen by the buyer, so only the checks on
+  chain protect the holder. They are the same checks as in `swap_leg`. A hostile buyer can
+  route so that the card gets the signed minimum and keep the rest. The minimums are
+  therefore what matters, and the page must set them from a fresh quote.
+- The fees for the ordered legs sit in the order account. Each fill pays one to the buyer.
+  Fees not used, and the order's rent, go back to the holder when the order is closed.
+- An order never blocks the holder. `swap_leg`, `withdraw`, `transfer_card` and
+  `close_card` work with an order open. If some of the waiting SOL has left, a fill swaps
+  what remains and the minimum shrinks in proportion, rounded up.
+- `tidy` lets the buyer close an empty in-between token account of the card, for its rent.
+  It leaves alone any account with tokens in it or with more SOL than its rent.
+- If the buyer does nothing, the SOL stays waiting, and the holder can swap or withdraw it.
 
 **Each card has its own token accounts.** The six leg accounts are the associated
 token accounts of the card's own address. A shared account with a ledger would cost
@@ -109,8 +147,9 @@ just before the sale lands. Only the program can unlock it, and it does so in tw
 places: inside `transfer_card`, which locks it again in the recipient's wallet in the
 same instruction, and inside `close_card`, which burns it. No key can unlock a card;
 the config address signs only from inside the program. Every holder instruction
-(`top_up`, `deposit_sharp`, `swap_leg`, `withdraw`, `sweep`, `close_card`, `transfer_card`) refuses
-unless the NFT is in that locked state.
+(`top_up`, `deposit_sharp`, `swap_leg`, `place_order`, `withdraw`, `sweep`, `close_card`,
+`transfer_card`), and the buyer's `fill_leg` and `tidy`, refuses unless the NFT is in that
+locked state.
 
 **A card changes hands with the recipient's own minimums.** `transfer_card` is signed
 by the holder and the recipient. The recipient states the least of each token and of
@@ -173,7 +212,13 @@ what is listed. The 0.01 SOL Metaplex fee inside the `create_card` figure is the
 - `transfer_card`: the recipient pays 2,039,280 lamports for their NFT token account
   if it does not exist; the old holder gets the same amount back from theirs. The
   lock itself adds no account and no rent.
-- Program size 424,056 bytes. Rent for it at mainnet's rate is about 1.0928 SOL.
+- An order account is 217 bytes. The holder pays its rent and gets it back when the order
+  is closed.
+- Program size: 424,056 bytes for the first build, whose rent on mainnet is about 1.0924
+  SOL. The one signature build is 473,064 bytes built locally (the Docker build can differ
+  a little). The upgrade adds 49,008 bytes to the program's account, about 0.1262 SOL of
+  rent that stays there. It also needs a deposit of about 1.2186 SOL for the upload, which
+  comes back when the upgrade lands.
 - Compute units: create 233,694; payment and transfer 125,244; withdraw everything
   and close 265,106; a swap with the test route 145,710; a SHARP deposit about
   26,000 (41,000 when the card's SHARP account is made in the same transaction).
@@ -232,6 +277,13 @@ To run it again: `scripts/copy_mainnet.py`, then the command at the top of
 Every transaction has one signer, the holder, except a handover, which the recipient
 signs too.
 
+With an order the holder signs once: `create_card` and `place_order` in one transaction
+(851 bytes), or `top_up` and `place_order` (554 bytes). The buyer then signs the six fills
+and pays their network fees. The SHARP leg's fill, with the saved live answer, is 921 bytes
+without a lookup table. Closing an order early is one more signature (`close_order`).
+
+Without an order:
+
 1. Create: one transaction.
 2. Buy: one transaction per leg, six in all. A route through more than
    one pool needs Jupiter's lookup tables to fit. With six saved live Jupiter answers for 0.16 SOL per leg they came
@@ -259,10 +311,13 @@ signs too.
 
 Needs Rust 1.89.0, Anchor 1.2.2 crates and the Solana tools with `cargo build-sbf`.
 It builds the program twice (the real one, and one that also accepts the test swap
-program), builds the test swap and hook program, and runs 59 program tests in LiteSVM
-against the real Metaplex Token Metadata binary, plus 21 client tests (15 in the
-library, 6 that run `card_tx`). Set
+program), builds the test swap and hook program, and runs 78 program tests in LiteSVM
+against the real Metaplex Token Metadata binary, plus 24 client tests (16 in the
+library, 8 that run `card_tx`). Set
 `CARGO_TARGET_DIR` to share a build cache with a sister project.
+
+`python3 launch/test_lib.py` tests the check that `5_make_immutable.sh` makes on the test
+card (10 tests, made-up transactions, no network).
 
 ## Verified build
 
@@ -273,8 +328,10 @@ vault program:
         -b solanafoundation/solana-verifiable-build:4.1.2
 
 The result is `launch/sharp_card.so`. Its hash, the source commit and the image are in
-`launch/verified-build.env`. Only that file is deployed: `launch/1_deploy.sh` refuses
-any other, and checks the program on chain against the same hash afterwards. To check
+`launch/verified-build.env`. Only that file is deployed: `launch/1_deploy.sh` and
+`launch/6_upgrade.sh` refuse any other. For an upgrade, push the source first, build that
+commit with the command above, copy the result to `launch/sharp_card.so`, and put its hash
+and the commit in `launch/verified-build.env`. Each script then checks the program on chain against the same hash. To check
 it yourself, run the command above on that commit and compare:
 
     solana-verify get-executable-hash target/deploy/sharp_card.so
@@ -302,8 +359,8 @@ transaction as a withdrawal of everything.
 
 - **Metaplex Token Metadata** (upgradeable, not ours). Used by `create_card`,
   `transfer_card` and `close_card(true)`. If it changed so that those calls fail, new
-  cards and handovers would stop. `top_up`, `deposit_sharp`, `swap_leg`, `withdraw`, `sweep` and
-  `close_card(false)` make no call to it, so nothing a card holds can be trapped by
+  cards and handovers would stop. `top_up`, `deposit_sharp`, `swap_leg`, `place_order`,
+  `fill_leg`, `tidy`, `close_order`, `withdraw`, `sweep` and `close_card(false)` make no call to it, so nothing a card holds can be trapped by
   it. If it changed so that a frozen NFT could be thawed by someone else, the lock
   would be weaker; the program still requires the locked state for every holder
   instruction, so a card whose NFT was moved that way would stop working, and
@@ -316,7 +373,9 @@ transaction as a withdrawal of everything.
 ## Launch order
 
 The scripts in `launch/` do one step each. Each one checks that it is talking to
-mainnet, says what the step costs, asks before it sends, and can be run again.
+mainnet, says what the step costs, asks before it sends, and can be run again. Steps 1 to
+4 are done. The upgrade has number 6 because it was added later, but it comes before step
+5, which is the last one.
 
 1. `1_deploy.sh` deploys the verified build. The deploying wallet becomes the upgrade
    authority. The build in `.build/test` also accepts a test swap program and must never
@@ -330,19 +389,31 @@ mainnet, says what the step costs, asks before it sends, and can be run again.
    accounts for the six tokens has to make them in a transaction of its own before the
    full exit.
 4. `4_verify.sh` writes the public verified build record.
-5. One real card on mainnet with a small amount: create, one swap per leg through real
-   Jupiter, hand it to a second wallet, withdraw a part, withdraw everything and close.
-   Run `close_card(false)` on a second card too. Until then this has been run on copied
-   mainnet accounts only.
-6. `5_make_immutable.sh CARD_NUMBER` removes the upgrade authority for good. It refuses
-   until the chain shows that card paid in, bought all six tokens, paid everything out
-   and closed. It does not look for the handover or for the second card. After it
-   nothing can be fixed.
+5. `6_upgrade.sh` puts the one signature build in place of the first one, at the same
+   address. Cards made before it keep working. It takes only the file with the recorded
+   hash, makes the program's account larger if needed, uploads the file to a temporary
+   account and then swaps it in. The old program stays live until the last transaction. If
+   it stops half way, run it again: it carries on with the same temporary account.
+   The page and the buyer service that use orders must not go live before it.
+6. `4_verify.sh` again, so that the public record names the new commit.
+7. One real card on mainnet with a small amount, made after the upgrade: create and order
+   in one signature, six fills by the buyer through real Jupiter, withdraw everything and
+   close. Also hand a card to a second wallet, withdraw a part, and run
+   `close_card(false)` on a second card.
+8. `5_make_immutable.sh CARD_NUMBER` removes the upgrade authority for good. It refuses
+   until the chain shows that this card was made, ordered, filled in all six legs, paid out
+   in full and closed, all after the last upgrade. Legs bought with `swap_leg` do not count.
+   It does not look for the handover or for the second card. After it nothing can be fixed.
 
 ## Known limits
 
 - Real Jupiter swaps have been executed only in LiteSVM on copied mainnet accounts,
-  never on a cluster. Routes through ZeroFi and BisonFi have not been executed at all.
+  not in this repository's tests on a cluster. Routes through ZeroFi and BisonFi have not
+  been executed at all.
+- `fill_leg` has been run only with the test swap program, in LiteSVM and on a local
+  validator, not with a real Jupiter route. It runs the same swap code as `swap_leg`.
+- The program cannot tell a good fill from a poor one above the signed minimum, and it
+  cannot make a buyer act.
 - The holder decides when and whether to swap each leg. A holder can leave a leg as
   SOL, including the SHARP leg.
 - The NFT cannot be burned or moved outside the program while it is locked, and it is

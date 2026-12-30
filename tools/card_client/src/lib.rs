@@ -82,6 +82,11 @@ pub fn nft_token(holder: &Pubkey, number: u64) -> Pubkey {
     ata(holder, &nft_mint(number), &TOKEN)
 }
 
+/// The one order `holder` can have open on card `number`.
+pub fn order(number: u64, holder: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(&[b"order", card(number).as_ref(), holder.as_ref()], &PROGRAM_ID).0
+}
+
 /// The six mints and their token programs, as stored in the config account.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Legs {
@@ -112,6 +117,34 @@ pub struct CardView {
     pub created_at: i64,
 }
 
+/// An order account, decoded: which buyer may swap each leg's waiting SOL, for at
+/// least what, until when.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OrderView {
+    pub card: Pubkey,
+    pub holder: Pubkey,
+    pub buyer: Pubkey,
+    /// Lamports still to swap, per leg. 0 once the leg is filled.
+    pub lamports: [u64; LEGS],
+    /// The least raw tokens each leg must bring for the lamports it was placed with.
+    pub min_out: [u64; LEGS],
+    pub expires_at: i64,
+    pub fee_per_leg: u64,
+}
+impl OrderView {
+    /// What `fill_leg` will do for leg `leg` of a card with `pending` lamports waiting
+    /// on that leg: the lamports it swaps and the least tokens it accepts, worked out
+    /// as the program does. `None` if there is nothing left to swap.
+    pub fn fill(&self, leg: usize, pending: u64) -> Option<(u64, u64)> {
+        let ordered = self.lamports[leg];
+        let amount_in = ordered.min(pending);
+        if amount_in == 0 {
+            return None;
+        }
+        Some((amount_in, (self.min_out[leg] as u128 * amount_in as u128).div_ceil(ordered as u128) as u64))
+    }
+}
+
 fn u64_at(d: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(d[o..o + 8].try_into().unwrap())
 }
@@ -137,6 +170,24 @@ pub fn decode_card(d: &[u8]) -> Result<CardView, String> {
         paid_in: u64_at(d, 193),
         refunded: u64_at(d, 201),
         created_at: u64_at(d, 209) as i64,
+    })
+}
+
+/// Decodes an order account's data. It is as long as a card account; only the first
+/// eight bytes tell them apart.
+pub fn decode_order(d: &[u8]) -> Result<OrderView, String> {
+    use anchor_lang::Discriminator;
+    if d.len() != 217 || d[..8] != *sharp_card::Order::DISCRIMINATOR {
+        return Err("not an order account".into());
+    }
+    Ok(OrderView {
+        card: key_at(d, 8),
+        holder: key_at(d, 40),
+        buyer: key_at(d, 72),
+        lamports: six(d, 104),
+        min_out: six(d, 152),
+        expires_at: u64_at(d, 200) as i64,
+        fee_per_leg: u64_at(d, 208),
     })
 }
 
@@ -670,6 +721,105 @@ pub fn swap_leg_ixs(holder: &Pubkey, number: u64, leg: usize, legs: &Legs, amoun
         ixs.push(sweep_ix(holder, number, mint, program));
     }
     ixs
+}
+
+/// The holder lets `buyer` swap everything the card has waiting when this runs. Put it
+/// behind [`create_card_ix`] or [`top_up_ix`] in the same transaction: one signature for
+/// the pay-in and all the buys. `lamports` must be exactly what is then waiting, leg by
+/// leg (`OrderChanged` otherwise). `min_out[i]` must be over zero for every leg with SOL
+/// waiting. `expires_at` is a unix time at most a day away. `fee_per_leg` lamports a leg
+/// go to the buyer as it fills them; the rest comes back when the order is closed.
+/// Fails while the holder has another order on this card: close that one first.
+pub fn place_order_ix(holder: &Pubkey, number: u64, buyer: &Pubkey, lamports: [u64; LEGS], min_out: [u64; LEGS], expires_at: i64, fee_per_leg: u64) -> Instruction {
+    Instruction {
+        program_id: PROGRAM_ID,
+        accounts: sharp_card::accounts::PlaceOrder {
+            holder: *holder,
+            card: card(number),
+            nft_token: nft_token(holder, number),
+            config: config(),
+            order: order(number, holder),
+            system_program: SYSTEM,
+        }
+        .to_account_metas(None),
+        data: sharp_card::instruction::PlaceOrder { buyer: *buyer, lamports, min_out, expires_at, fee_per_leg }.data(),
+    }
+}
+
+/// The order's buyer swaps leg `leg` of `holder`'s order on card `number`. The amount
+/// and the minimum come from the order, not from this instruction ([`OrderView::fill`]).
+/// `min_fee` is the least the order must pay the buyer for it (`FeeTooLow` otherwise).
+pub fn fill_leg_ix(buyer: &Pubkey, holder: &Pubkey, number: u64, leg: usize, min_fee: u64, legs: &Legs, swap_program: &Pubkey, route: &Route) -> Instruction {
+    let c = card(number);
+    let mut accounts = sharp_card::accounts::FillLeg {
+        buyer: *buyer,
+        order: order(number, holder),
+        card: c,
+        nft_token: nft_token(holder, number),
+        config: config(),
+        wsol_mint: WSOL_MINT,
+        card_wsol: ata(&c, &WSOL_MINT, &TOKEN),
+        leg_account: ata(&c, &legs.mints[leg], &legs.programs[leg]),
+        token_program: TOKEN,
+        associated_token_program: ATA_PROGRAM,
+        system_program: SYSTEM,
+        swap_program: *swap_program,
+    }
+    .to_account_metas(None);
+    accounts.extend(route.accounts.iter().cloned());
+    Instruction {
+        program_id: PROGRAM_ID,
+        accounts,
+        data: sharp_card::instruction::FillLeg { leg: leg as u8, min_fee, swap_data: route.data.clone() }.data(),
+    }
+}
+
+/// [`swap_leg_ixs`] with the buyer in the holder's place: it pays for the accounts. The
+/// leg account's rent goes to the holder when the card is closed; the rent of an
+/// in-between account comes back to the buyer through [`tidy_ix`] if the route left it
+/// empty.
+pub fn fill_leg_ixs(buyer: &Pubkey, holder: &Pubkey, number: u64, leg: usize, min_fee: u64, legs: &Legs, swap_program: &Pubkey, route: &Route) -> Vec<Instruction> {
+    let c = card(number);
+    let mut ixs = vec![create_ata_ix(buyer, &c, &legs.mints[leg], &legs.programs[leg])];
+    for (mint, program) in &route.between {
+        ixs.push(create_ata_ix(buyer, &c, mint, program));
+    }
+    ixs.push(fill_leg_ix(buyer, holder, number, leg, min_fee, legs, swap_program, route));
+    for (mint, program) in &route.between {
+        ixs.push(tidy_ix(buyer, holder, number, mint, program));
+    }
+    ixs
+}
+
+/// The order's buyer closes an empty in-between account of the card and gets its rent.
+/// One with tokens or extra SOL in it is left alone, without an error. Works only while
+/// the order would let a fill through: the holder has the card, and it has not expired.
+pub fn tidy_ix(buyer: &Pubkey, holder: &Pubkey, number: u64, mint: &Pubkey, token_program: &Pubkey) -> Instruction {
+    let c = card(number);
+    Instruction {
+        program_id: PROGRAM_ID,
+        accounts: sharp_card::accounts::Tidy {
+            buyer: *buyer,
+            order: order(number, holder),
+            card: c,
+            nft_token: nft_token(holder, number),
+            config: config(),
+            stray: ata(&c, mint, token_program),
+            stray_program: *token_program,
+        }
+        .to_account_metas(None),
+        data: sharp_card::instruction::Tidy {}.data(),
+    }
+}
+
+/// Closes `holder`'s order; everything in it goes to `holder`. The holder can sign this
+/// at any time, anyone else once every leg is filled or the order has expired.
+pub fn close_order_ix(signer: &Pubkey, holder: &Pubkey, number: u64) -> Instruction {
+    Instruction {
+        program_id: PROGRAM_ID,
+        accounts: sharp_card::accounts::CloseOrder { signer: *signer, order: order(number, holder), holder: *holder }.to_account_metas(None),
+        data: sharp_card::instruction::CloseOrder {}.data(),
+    }
 }
 
 /// Closes a token account the card owns that is not one of its six leg accounts, and
@@ -1688,6 +1838,42 @@ mod tests {
         assert_eq!(ix.accounts.iter().filter(|m| m.is_signer).count(), 1);
         let ix = sweep_ix_with(&h, 1, &mint, &TOKEN_2022, &got);
         assert_eq!(ix.accounts.len(), 8 + 1 + 6);
+    }
+
+    #[test]
+    fn an_order_decodes_and_sizes_its_fills_like_the_program() {
+        use anchor_lang::AccountSerialize;
+        let (h, b) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let o = sharp_card::Order {
+            card: card(12),
+            holder: h,
+            buyer: b,
+            lamports: [100, 0, 3, 4, 5, 6],
+            min_out: [7, 8, 9, 10, 11, 12],
+            expires_at: -13,
+            fee_per_leg: 14,
+            bump: 255,
+        };
+        let mut d = vec![];
+        o.try_serialize(&mut d).unwrap();
+        assert_eq!(d.len(), 217);
+        let v = decode_order(&d).unwrap();
+        assert_eq!((v.card, v.holder, v.buyer), (card(12), h, b));
+        assert_eq!((v.lamports, v.min_out, v.expires_at, v.fee_per_leg), (o.lamports, o.min_out, -13, 14));
+        // Same length as a card, so only the discriminator keeps them apart.
+        assert!(decode_card(&d).is_err());
+        assert!(decode_order(&d[..216]).is_err());
+        let mut other = d.clone();
+        other[0] ^= 1;
+        assert!(decode_order(&other).is_err());
+        // Whole leg, part of it (rounded up), more waiting than ordered, nothing left.
+        assert_eq!(v.fill(0, 100), Some((100, 7)));
+        assert_eq!(v.fill(0, 50), Some((50, 4)));
+        assert_eq!(v.fill(0, 500), Some((100, 7)));
+        assert_eq!(v.fill(0, 0), None);
+        assert_eq!(v.fill(1, 100), None);
+        assert_ne!(order(12, &h), order(12, &b));
+        assert_ne!(order(12, &h), order(13, &h));
     }
 
     #[test]
