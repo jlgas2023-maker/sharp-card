@@ -3,7 +3,8 @@
 # card program. After it a bug can never be fixed. There is no undo.
 # It refuses until the chain itself shows one real card that went all the way on the
 # program as it is now, after its last upgrade: paid in with an order (place_order), all
-# six tokens bought through that order (fill_leg), everything withdrawn, closed.
+# six tokens bought through that order (fill_leg), at least one token sold through a sale
+# order (place_sell_order, sell_leg), the rest withdrawn, closed.
 #   ./launch/5_make_immutable.sh CARD_NUMBER
 source "$(dirname "$0")/common.sh"
 verified_build

@@ -8,14 +8,17 @@ bought, plus any SHARP its holder chose to add from their own wallet. There is n
 card. The NFT is locked in the holder's wallet: it can only change hands through this
 program's `transfer_card`, which checks what the card holds at that moment.
 
-**Status on 2026-12-29: live on Solana mainnet, and it can still be replaced.** Its
-program id is `GArX3Y4sU1g5iyBiNXsAC9hUYCDaMn7ZPUTRYSqzAWLG` and its upgrade authority is
-the wallet that deployed it. The build on chain that day is the first one (hash
-`eb8718598a086a77201b313f4de4ee9de0fe7a8d79189e4d87d017d1ee8d25e5`). It does not have
-`place_order`, `fill_leg`, `tidy` and `close_order`, described below. They arrive with
-`launch/6_upgrade.sh`, which had not been run when this was written. Compare the hash on
-chain with `launch/verified-build.env` to see which build is live, and look the address up
-in an explorer to see whether it still has an upgrade authority.
+**Status on 2026-12-30: live on Solana mainnet, still upgradeable, not locked.** Its
+program id is `GArX3Y4sU1g5iyBiNXsAC9hUYCDaMn7ZPUTRYSqzAWLG`. The wallet that deployed it is
+its upgrade authority and can still replace it. The build on chain is hash
+`d9a18cda1538c61e39138ef86a7485514224710a49f209807d057a2cd8061442`, made from commit
+`72e39d5d0a5d99ad838f87fcd3d38b9dbfcff2d6`. It has the one-signature buy (`place_order`,
+`fill_leg`, `tidy`, `close_order`). It does not have the one-signature sale
+(`place_sell_order`, `sell_leg`, `tidy_sell`, `close_sell_order`), also described below.
+That arrives with the next run of `launch/6_upgrade.sh`, which had not been run when this
+was written. Compare the hash on chain with `launch/verified-build.env` to see which build is
+live, and look the address up in an explorer to see whether it still has an upgrade
+authority.
 
 ## What a holder should know first
 
@@ -40,6 +43,9 @@ in an explorer to see whether it still has an upgrade authority.
 - **An order trusts its buyer for everything above the signed minimum.** The buyer picks
   the route. A hostile buyer can keep anything above the minimum the holder signed for
   each leg. The program guarantees the minimum and nothing more.
+- **A sell order trusts its buyer in the same way.** The holder signs the most tokens that
+  may be sold and the least SOL for them. A hostile buyer can keep anything above that
+  minimum. A sale can also fail, or not happen; the tokens then stay in the card.
 - **Some costs do not come back:** a 0.01 SOL Metaplex fee per card, a small account
   that cannot be closed, network fees and what the pools charge on each swap.
 - The rest is under "What the stock tokens can do", "What this depends on" and "Known
@@ -57,6 +63,10 @@ in an explorer to see whether it still has an upgrade authority.
 | Buy one leg of an order | `fill_leg` | the buyer named in the order |
 | Close an empty in-between token account of the card | `tidy` | the buyer named in the order |
 | Close an order | `close_order` | the wallet that placed it at any time; anyone once it is filled or expired |
+| Let a named buyer sell tokens of the card, within stated minimums | `place_sell_order` | the NFT holder |
+| Sell one leg of a sell order; the SOL goes to the holder's wallet | `sell_leg` | the buyer named in the sell order |
+| Close an empty in-between token account after a sale | `tidy_sell` | the buyer named in the sell order |
+| Cancel or close a sell order | `close_sell_order` | the wallet that placed it at any time; anyone once it is sold or expired |
 | Take out any percent of everything, in kind | `withdraw` | the NFT holder |
 | Close an emptied card and burn the NFT | `close_card` | the NFT holder |
 | Hand the card to someone else | `transfer_card` | the NFT holder and the recipient |
@@ -68,7 +78,7 @@ in an explorer to see whether it still has an upgrade authority.
 mints and the metadata base address and makes the collection. There is no setter for
 any of it afterwards.
 
-The program takes no fee (an order's fee is set by the holder and goes to its buyer). It has no admin withdrawal, no pause and no admin key. The
+The program takes no fee (the fee of a buy or sell order is set by the holder and goes to its buyer). It has no admin withdrawal, no pause and no admin key. The
 one standing power is the program upgrade authority, which can replace the whole
 program until it is given up. `initialize` must run before it is given up.
 
@@ -104,6 +114,26 @@ least of each token the holder accepts for it, an end time and a fee per leg.
 - `tidy` lets the buyer close an empty in-between token account of the card, for its rent.
   It leaves alone any account with tokens in it or with more SOL than its rent.
 - If the buyer does nothing, the SOL stays waiting, and the holder can swap or withdraw it.
+
+**A sell order is one signature for a sale.** `place_sell_order` mirrors the buy order. It
+names one buyer, how many tokens of each leg to sell, the least SOL for each, an end time at
+most a day away and a fee per leg.
+
+- The SOL a sale brings goes to the holder's wallet inside the same instruction. It never
+  mixes with the card's waiting SOL, and the buyer never holds it.
+- The buyer can sell each ordered leg once, up to the ordered amount. If the route sells
+  only part of it, the sale must still bring the whole minimum, and the rest of the tokens
+  stay in the card. The minimum shrinks only when the card itself holds fewer tokens than
+  ordered, because the holder took some out: then in proportion, rounded up.
+- The holder also signs the balances the page read. The order fails with `NotHeld` if the
+  card holds less by then. Without that, "sell half" signed twice could sell half, and then
+  half of the rest.
+- It works only while its placer holds the card. Handing the card over stops it, and it
+  works again if the card comes back to that wallet before it expires. Close it before a
+  handover if that is not wanted.
+- The holder can cancel it at any time with `close_sell_order`. Anyone can close it once
+  every leg is sold or it has expired. The rent and unused fees always go to the holder.
+- It never blocks the holder, and it can be open next to a buy order.
 
 **Each card has its own token accounts.** The six leg accounts are the associated
 token accounts of the card's own address. A shared account with a ledger would cost
@@ -148,7 +178,8 @@ places: inside `transfer_card`, which locks it again in the recipient's wallet i
 same instruction, and inside `close_card`, which burns it. No key can unlock a card;
 the config address signs only from inside the program. Every holder instruction
 (`top_up`, `deposit_sharp`, `swap_leg`, `place_order`, `withdraw`, `sweep`, `close_card`,
-`transfer_card`), and the buyer's `fill_leg` and `tidy`, refuses unless the NFT is in that
+`transfer_card`, `place_sell_order`), and the buyer's `fill_leg`, `tidy`, `sell_leg` and
+`tidy_sell`, refuses unless the NFT is in that
 locked state.
 
 **A card changes hands with the recipient's own minimums.** `transfer_card` is signed
@@ -212,13 +243,13 @@ what is listed. The 0.01 SOL Metaplex fee inside the `create_card` figure is the
 - `transfer_card`: the recipient pays 2,039,280 lamports for their NFT token account
   if it does not exist; the old holder gets the same amount back from theirs. The
   lock itself adds no account and no rent.
-- An order account is 217 bytes. The holder pays its rent and gets it back when the order
+- An order account, to buy or to sell, is 217 bytes. The holder pays its rent and gets it back when the order
   is closed.
-- Program size: 424,056 bytes for the first build, whose rent on mainnet is about 1.0924
-  SOL. The one signature build is 473,064 bytes built locally (the Docker build can differ
-  a little). The upgrade adds 49,008 bytes to the program's account, about 0.1262 SOL of
-  rent that stays there. It also needs a deposit of about 1.2186 SOL for the upload, which
-  comes back when the upgrade lands.
+- Program size: the build with the one-signature buy is 473,064 bytes built locally, against
+  424,056 for the first one. The build with the sale is larger again; its size is known once
+  the Docker build is made, and `launch/6_upgrade.sh` prints it. An upgrade costs rent for
+  the bytes the program's account is short of, which stays there, and a deposit for the
+  upload, which comes back when the upgrade lands. The script shows both before it asks.
 - Compute units: create 233,694; payment and transfer 125,244; withdraw everything
   and close 265,106; a swap with the test route 145,710; a SHARP deposit about
   26,000 (41,000 when the card's SHARP account is made in the same transaction).
@@ -282,6 +313,12 @@ With an order the holder signs once: `create_card` and `place_order` in one tran
 and pays their network fees. The SHARP leg's fill, with the saved live answer, is 921 bytes
 without a lookup table. Closing an order early is one more signature (`close_order`).
 
+A sale with a sell order is also one signature: `place_sell_order` (788 bytes, 14 accounts).
+The buyer then signs one sale per leg and pays its network fee. With six saved live Jupiter
+answers those came to 618 to 689 bytes with the answers' lookup tables. Cancelling is one
+more signature (`close_sell_order`); replacing one is not, since the close fits in front of
+the new order (802 bytes).
+
 Without an order:
 
 1. Create: one transaction.
@@ -311,9 +348,9 @@ Without an order:
 
 Needs Rust 1.89.0, Anchor 1.2.2 crates and the Solana tools with `cargo build-sbf`.
 It builds the program twice (the real one, and one that also accepts the test swap
-program), builds the test swap and hook program, and runs 78 program tests in LiteSVM
-against the real Metaplex Token Metadata binary, plus 24 client tests (16 in the
-library, 8 that run `card_tx`). Set
+program), builds the test swap and hook program, and runs 102 program tests in LiteSVM
+against the real Metaplex Token Metadata binary, plus 29 client tests (19 in the
+library, 10 that run `card_tx`). Set
 `CARGO_TARGET_DIR` to share a build cache with a sister project.
 
 `python3 launch/test_lib.py` tests the check that `5_make_immutable.sh` makes on the test
@@ -346,7 +383,7 @@ output of `./test.sh` is for testing and is not deployed.
 `tools/card_client` builds unsigned transactions for a wallet to sign. It signs
 nothing, sends nothing and makes no network calls. `card_tx` is its command line
 form. `scripts/jupiter_route.py` asks Jupiter's public API for a quote, the swap
-instruction and a second quote (read only). See INTERFACE.md.
+instruction and a second quote (read only), for purchases only so far. See INTERFACE.md.
 
 The client does not trust a Jupiter answer. It accepts only the plain `route`
 instruction with the card's own accounts at fixed places and no platform fee, needs
@@ -360,22 +397,23 @@ transaction as a withdrawal of everything.
 - **Metaplex Token Metadata** (upgradeable, not ours). Used by `create_card`,
   `transfer_card` and `close_card(true)`. If it changed so that those calls fail, new
   cards and handovers would stop. `top_up`, `deposit_sharp`, `swap_leg`, `place_order`,
-  `fill_leg`, `tidy`, `close_order`, `withdraw`, `sweep` and `close_card(false)` make no call to it, so nothing a card holds can be trapped by
+  `fill_leg`, `tidy`, `close_order`, the four sale instructions, `withdraw`, `sweep` and `close_card(false)` make no call to it, so nothing a card holds can be trapped by
   it. If it changed so that a frozen NFT could be thawed by someone else, the lock
   would be weaker; the program still requires the locked state for every holder
   instruction, so a card whose NFT was moved that way would stop working, and
   nothing in this program could put it back.
 - **Jupiter v6** (upgradeable, not ours). The only swap program the real build
   accepts. The program trusts nothing about it and checks results. If Jupiter went
-  away, waiting SOL could not be swapped and would leave through `withdraw`.
+  away, waiting SOL could not be swapped and would leave through `withdraw`, and tokens
+  could not be sold from inside a card and would leave the same way.
 - **Token and Token-2022**, and the stock token issuers' powers listed above.
 
 ## Launch order
 
 The scripts in `launch/` do one step each. Each one checks that it is talking to
 mainnet, says what the step costs, asks before it sends, and can be run again. Steps 1 to
-4 are done. The upgrade has number 6 because it was added later, but it comes before step
-5, which is the last one.
+4 are done, and `6_upgrade.sh` has been run once, for the one-signature buy. What is left is
+the upgrade that adds the sale, and step 5, which is the last one.
 
 1. `1_deploy.sh` deploys the verified build. The deploying wallet becomes the upgrade
    authority. The build in `.build/test` also accepts a test swap program and must never
@@ -389,21 +427,22 @@ mainnet, says what the step costs, asks before it sends, and can be run again. S
    accounts for the six tokens has to make them in a transaction of its own before the
    full exit.
 4. `4_verify.sh` writes the public verified build record.
-5. `6_upgrade.sh` puts the one signature build in place of the first one, at the same
-   address. Cards made before it keep working. It takes only the file with the recorded
-   hash, makes the program's account larger if needed, uploads the file to a temporary
-   account and then swaps it in. The old program stays live until the last transaction. If
-   it stops half way, run it again: it carries on with the same temporary account.
-   The page and the buyer service that use orders must not go live before it.
+5. `6_upgrade.sh` puts the build with the sale in place of the one that is live now, at the
+   same address. Cards and buy orders made before it keep working. It takes only the file
+   with the recorded hash and replaces only the build named in it, makes the program's
+   account larger if needed, uploads the file to a temporary account and then swaps it in.
+   The old program stays live until the last transaction. If it stops half way, run it
+   again: it carries on with the same temporary account.
+   The page and the buyer service must not offer the sale before it.
 6. `4_verify.sh` again, so that the public record names the new commit.
 7. One real card on mainnet with a small amount, made after the upgrade: create and order
-   in one signature, six fills by the buyer through real Jupiter, withdraw everything and
-   close. Also hand a card to a second wallet, withdraw a part, and run
-   `close_card(false)` on a second card.
+   in one signature, six fills by the buyer through real Jupiter, sell part of it with a sell
+   order and see the SOL arrive in the wallet, withdraw everything and close. Also hand a
+   card to a second wallet, withdraw a part, and run `close_card(false)` on a second card.
 8. `5_make_immutable.sh CARD_NUMBER` removes the upgrade authority for good. It refuses
    until the chain shows that this card was made, ordered, filled in all six legs, paid out
    in full and closed, all after the last upgrade. Legs bought with `swap_leg` do not count.
-   It does not look for the handover or for the second card. After it nothing can be fixed.
+   It also refuses unless at least one token was sold through a one-signature sale. It does not look for the handover or for the second card: check those by hand. After it nothing can be fixed.
 
 ## Known limits
 
@@ -412,6 +451,10 @@ mainnet, says what the step costs, asks before it sends, and can be run again. S
   been executed at all.
 - `fill_leg` has been run only with the test swap program, in LiteSVM and on a local
   validator, not with a real Jupiter route. It runs the same swap code as `swap_leg`.
+- `sell_leg` has been run only with the test swap program, in LiteSVM. Six live Jupiter
+  answers for a sale were read and pass the client's checks, but none was executed.
+- A sell order can sell for less than the market if its minimum is low or old. The program
+  knows no prices.
 - The program cannot tell a good fill from a poor one above the signed minimum, and it
   cannot make a buyer act.
 - The holder decides when and whether to swap each leg. A holder can leave a leg as

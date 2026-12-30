@@ -1,13 +1,13 @@
 #!/bin/bash
-# Step 6: replace the card program on chain with the new build, the one that lets a card
-# be made and filled with one signature. Run it after steps 1 to 4 and before step 5.
+# Step 6: replace the card program on chain with the new build, the one that lets a holder
+# sell tokens out of a card with one signature. Run it after steps 1 to 4 and before step 5.
 # Same address, same cards, same setup. Your wallet signs, as the upgrade authority.
 # Puts launch/sharp_card.so on chain, the file built inside Docker by solana-verify, and
 # nothing else. It never rebuilds. If it stops half way, run it again: it carries on with
 # the same temporary account, and the program on chain stays the old one until the end.
 source "$(dirname "$0")/common.sh"
-# The build that is being replaced: public commit b946069107dff031a5478bbc464547f6ebc71c92.
-OLD_HASH=eb8718598a086a77201b313f4de4ee9de0fe7a8d79189e4d87d017d1ee8d25e5
+# The build that is being replaced: public commit 72e39d5d0a5d99ad838f87fcd3d38b9dbfcff2d6.
+OLD_HASH=d9a18cda1538c61e39138ef86a7485514224710a49f209807d057a2cd8061442
 LOADER=BPFLoaderUpgradeab1e11111111111111111111111
 verified_build
 [ "$VERIFIED_HASH" != "$OLD_HASH" ] || die "$VERIFIED_ENV still names the build that is on chain already. Record the new Docker build first: see 'Verified build' in README.md."
@@ -101,4 +101,4 @@ ON_CHAIN=$(onchain_hash "$VERIFIED_HASH")
 rm -f "$UPGRADE_BUFFER_KEY" # used up; its deposit is back in the wallet
 echo "wallet:   $(sol "$(chain balance "$ME")") SOL"
 echo "Step 6 done. The program on chain is the new verified build and your wallet can still upgrade it."
-echo "Next: ./launch/4_verify.sh (the public record must name the new commit), then one real card bought with one signature. See 'Launch order' in README.md."
+echo "Next: ./launch/4_verify.sh (the public record must name the new commit), then one real card bought with one signature and partly sold with another. See 'Launch order' in README.md."

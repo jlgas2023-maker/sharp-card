@@ -473,3 +473,103 @@ fn the_buyer_fills_a_leg_of_the_order() {
     assert_eq!(ixs[0].0, sharp_card::instruction::Tidy::DISCRIMINATOR.to_vec());
     assert!(keys.contains(&ata(&card(1), &l.mints[0], &TOKEN_2022)));
 }
+
+#[test]
+fn one_signature_places_a_sell_order() {
+    let (h, b) = (Pubkey::new_unique(), Pubkey::new_unique());
+    let (hs, bs, cfg) = (h.to_string(), b.to_string(), config_b64());
+    let args = |tokens: [u64; 6], min: [u64; 6], held: [u64; 6], extra: &[&str]| {
+        let mut v: Vec<String> = ["place-sell-order", &hs, &cfg, "1", &bs].iter().map(|s| s.to_string()).collect();
+        v.extend([tokens, min, held].concat().iter().map(|n| n.to_string()));
+        v.extend(["1800000000", "3000000", BLOCKHASH].iter().chain(extra).map(|s| s.to_string()));
+        run(&v.iter().map(|s| s.as_str()).collect::<Vec<_>>())
+    };
+    let (tokens, min, held) = ([10, 0, 12, 13, 14, 15], [1, 0, 3, 4, 5, 6], [10, 11, 12, 13, 14, 99]);
+    let v = args(tokens, min, held, &[]).unwrap();
+    let (ixs, signers, keys) = card_ixs(&v);
+    assert_eq!((ixs.len(), signers, keys[0]), (1, 1, h));
+    assert_eq!(ixs[0].0, sharp_card::instruction::PlaceSellOrder::DISCRIMINATOR.to_vec());
+    let mut want = b.to_bytes().to_vec();
+    for n in [tokens, min, held].concat() {
+        want.extend(n.to_le_bytes());
+    }
+    want.extend(1_800_000_000i64.to_le_bytes());
+    want.extend(3_000_000u64.to_le_bytes());
+    assert_eq!(ixs[0].1, want);
+    assert!(keys.contains(&sell_order(1, &h)));
+    println!("place_sell_order: {} bytes, {} accounts", v["bytes"], v["accounts"]);
+    // The old one closed in front, still one signature.
+    let v = args(tokens, min, held, &["--replace"]).unwrap();
+    let (ixs, signers, _) = card_ixs(&v);
+    assert_eq!((ixs.len(), signers), (2, 1));
+    assert_eq!(ixs[0].0, sharp_card::instruction::CloseSellOrder::DISCRIMINATOR.to_vec());
+    println!("close_sell_order + place_sell_order: {} bytes, {} accounts", v["bytes"], v["accounts"]);
+    // No minimum, more than held, nothing at all.
+    assert!(args(tokens, [1, 0, 0, 4, 5, 6], held, &[]).unwrap_err().contains("leg 2 is for sale"));
+    assert!(args(tokens, min, [9, 11, 12, 13, 14, 99], &[]).unwrap_err().contains("only 9 held"));
+    assert!(args([0; 6], min, held, &[]).unwrap_err().contains("nothing to sell"));
+    let v = run(&["addresses", "1", &hs]).unwrap();
+    assert_eq!(v["sell_order"].as_str().unwrap(), sell_order(1, &h).to_string());
+}
+
+#[test]
+fn the_buyer_sells_a_leg_of_the_order() {
+    let mut l = legs();
+    l.mints[5] = "96GQHCU6vBhgqzpv3ceYH1rdGMQFmJg6KwdSBimKgTWb".parse().unwrap();
+    let cfg = config_for(&l);
+    let (h, b) = (Pubkey::new_unique(), Pubkey::new_unique());
+    let saved = format!("{}/tests/fixtures/sell_sharp.json", env!("CARGO_MANIFEST_DIR"));
+    let answer: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&saved).unwrap()).unwrap();
+    let get = |f: &str| -> u64 { answer["quote"][f].as_str().unwrap().parse().unwrap() };
+    let (amount, floor) = (get("inAmount"), get("otherAmountThreshold"));
+    let c = |held: u64| {
+        b64_account(&sharp_card::Card { number: 1, nft_mint: nft_mint(1), bump: 1, amounts: [0, 0, 0, 0, 0, held], pending: [0; 6], spent: [0; 6], paid_in: 1, refunded: 0, created_at: 1 })
+    };
+    let o = |number: u64, tokens: u64, min: u64| {
+        b64_account(&sharp_card::SellOrder { card: card(number), holder: h, buyer: b, tokens: [0, 0, 0, 0, 0, tokens], min_sol: [0, 0, 0, 0, 0, min], expires_at: 1_800_000_000, fee_per_leg: 3_000_000, bump: 1 })
+    };
+    let (bs, hs) = (b.to_string(), h.to_string());
+    let v = run(&["sell", &bs, &cfg, &c(amount), &o(1, amount, floor), "5", "3000000", &saved, BLOCKHASH]).unwrap();
+    let (ixs, signers, keys) = card_ixs(&v);
+    assert_eq!((ixs.len(), signers, keys[0]), (1, 1, b));
+    assert_eq!(ixs[0].0, sharp_card::instruction::SellLeg::DISCRIMINATOR.to_vec());
+    assert_eq!(ixs[0].1[..9], [&[5u8][..], &3_000_000u64.to_le_bytes()].concat());
+    assert!(keys.contains(&sell_order(1, &h)) && keys.contains(&h) && !keys.contains(&order(1, &h)));
+    println!("sell_leg, SHARP leg: {} bytes, {} accounts", v["bytes"], v["accounts"]);
+    // The card holds more than is for sale; its copy of the balance is out of date.
+    run(&["sell", &bs, &cfg, &c(amount * 2), &o(1, amount, 1), "5", "3000000", &saved, BLOCKHASH]).unwrap();
+    run(&["sell", &bs, &cfg, &c(0), &o(1, amount, floor), "5", "3000000", &saved, BLOCKHASH, "--held", &amount.to_string()]).unwrap();
+    let no = |a: &[&str], want: &str| {
+        let e = run(a).unwrap_err();
+        assert!(e.contains(want), "{e}");
+    };
+    no(&["sell", &bs, &cfg, &c(amount), &o(1, amount, floor * 2), "5", "3000000", &saved, BLOCKHASH], "asks for at least");
+    // Less in the card than the route sells.
+    no(&["sell", &bs, &cfg, &c(amount - 1), &o(1, amount, floor), "5", "3000000", &saved, BLOCKHASH], "built to spend");
+    no(&["sell", &bs, &cfg, &c(0), &o(1, amount, floor), "5", "3000000", &saved, BLOCKHASH], "nothing is left");
+    no(&["sell", &hs, &cfg, &c(amount), &o(1, amount, floor), "5", "3000000", &saved, BLOCKHASH], "as its buyer");
+    no(&["sell", &bs, &cfg, &c(amount), &o(1, amount, floor), "5", "3000001", &saved, BLOCKHASH], "a leg, not");
+    no(&["sell", &bs, &cfg, &c(amount), &o(2, amount, floor), "5", "3000000", &saved, BLOCKHASH], "another card");
+    no(&["sell", &bs, &cfg, &c(amount), &o(1, amount, floor), "4", "3000000", &saved, BLOCKHASH], "nothing is left");
+    no(&["sell", &bs, &cfg, &c(amount), &o(1, amount, floor), "6", "3000000", &saved, BLOCKHASH], "0 to 5");
+    // The answer of a purchase.
+    let purchase = format!("{}/tests/fixtures/route_sharp.json", env!("CARGO_MANIFEST_DIR"));
+    no(&["sell", &bs, &cfg, &c(amount), &o(1, amount, floor), "5", "3000000", &purchase, BLOCKHASH], "sell from");
+    let v = run(&["read-sell-order", &o(1, amount, 9)]).unwrap();
+    assert_eq!((v["buyer"].as_str().unwrap(), v["holder"].as_str().unwrap()), (bs.as_str(), hs.as_str()));
+    assert_eq!((v["tokens"][5].as_u64(), v["min_sol"][5].as_u64()), (Some(amount), Some(9)));
+    assert!(run(&["read-sell-order", &c(1)]).is_err() && run(&["read-order", &o(1, 1, 1)]).is_err());
+    let v = run(&["ask-sell", &cfg, "1", "5"]).unwrap();
+    assert_eq!((v["inputMint"].as_str().unwrap(), v["outputMint"].as_str().unwrap()), (l.mints[5].to_string().as_str(), sharp_card::WSOL_MINT.to_string().as_str()));
+    assert_eq!(v["destinationTokenAccount"].as_str().unwrap(), ata(&card(1), &sharp_card::WSOL_MINT, &TOKEN).to_string());
+
+    let v = run(&["close-sell-order", &bs, &hs, "1", BLOCKHASH]).unwrap();
+    let (ixs, signers, keys) = card_ixs(&v);
+    assert_eq!((signers, keys[0]), (1, b));
+    assert!(keys.contains(&h) && keys.contains(&sell_order(1, &h)));
+    assert_eq!(ixs[0].0, sharp_card::instruction::CloseSellOrder::DISCRIMINATOR.to_vec());
+    let v = run(&["tidy-sell", &bs, &hs, "1", &l.mints[0].to_string(), &TOKEN_2022.to_string(), BLOCKHASH]).unwrap();
+    let (ixs, _, keys) = card_ixs(&v);
+    assert_eq!(ixs[0].0, sharp_card::instruction::TidySell::DISCRIMINATOR.to_vec());
+    assert!(keys.contains(&ata(&card(1), &l.mints[0], &TOKEN_2022)));
+}

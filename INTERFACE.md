@@ -9,13 +9,41 @@ Program id: `GArX3Y4sU1g5iyBiNXsAC9hUYCDaMn7ZPUTRYSqzAWLG`
 
 ## Changes
 
-### Latest (one signature)
+### Latest (one-signature sale)
+
+Four new instructions and one new account. A holder signs one sell order, and a buyer named
+in it sells tokens out of the card, leg by leg. The SOL goes straight to the holder's
+wallet. Every older instruction has the same accounts, data and codes as before, and cards
+and buy orders made before the upgrade work unchanged. None of this is on chain until
+`launch/6_upgrade.sh` has been run with the new build; before that these instructions fail
+with 101 (unknown instruction).
+
+- New instructions `place_sell_order`, `sell_leg`, `tidy_sell`, `close_sell_order`. See
+  "Instructions", and "A sale with one signature" for the flow.
+- New account `SellOrder`, 217 bytes, the same length as a card and a buy order. Tell them
+  apart by the first 8 bytes. See "Sell order account". A sell order and a buy order of the
+  same wallet can be open on a card at the same time.
+- New events `SellOrderPlaced` and `LegSold`. New errors 32 `NotHeld` and 33 `WrongSale`.
+- **The SOL of a sale never mixes with the card's waiting SOL.** `pending` does not change,
+  and the card cannot swap or withdraw that SOL later. It is in the holder's wallet when the
+  instruction ends.
+- **A sale that sells only part of the tokens must still bring the whole minimum.** The
+  tokens it did not sell stay in the card, and the leg counts as sold.
+- **What a sell order does not protect against.** The buyer chooses the route. A hostile
+  buyer can keep anything above the signed minimum. Set `min_sol` from a fresh quote.
+- Client: `place_sell_order_ix`, `sell_leg_ix`, `sell_leg_ixs`, `tidy_sell_ix`,
+  `close_sell_order_ix`, `sell_order`, `decode_sell_order`, `jupiter_ask_sell`,
+  `sell_route_from_jupiter`, `check_sell_quotes`. `card_tx` has `ask-sell`,
+  `read-sell-order`, `place-sell-order`, `sell`, `tidy-sell` and `close-sell-order`, and
+  `addresses` prints `sell_order` when it is given a holder.
+
+### Before that (one signature)
 
 Four new instructions and one new account. A holder signs one transaction, the pay-in and
 an order, and a buyer named in the order does the six swaps. Every older instruction has
 the same accounts, data and codes as before, and cards made before the upgrade work
-unchanged. None of this is on chain until `launch/6_upgrade.sh` has been run; before that
-these instructions fail with 101 (unknown instruction).
+unchanged. This is the build that is live on mainnet now (source commit
+`72e39d5d0a5d99ad838f87fcd3d38b9dbfcff2d6`).
 
 - New instructions `place_order`, `fill_leg`, `tidy`, `close_order`. See "Instructions".
 - New account `Order`, 217 bytes, the same length as a card. Tell them apart by the first
@@ -273,6 +301,7 @@ card number as 8 bytes, little endian.
 | Metadata (Metaplex program) | `"metadata"`, Metaplex id, mint |
 | Master edition (Metaplex program) | `"metadata"`, Metaplex id, mint, `"edition"` |
 | Order | `"order"`, card address, address of the wallet that placed it. One per card and wallet |
+| Sell order | `"sell"`, card address, address of the wallet that placed it. One per card and wallet |
 | Card's account for leg i | associated token account of (card, mint i, token program i) |
 | Card's wrapped SOL account | associated token account of (card, wrapped SOL mint, Token program). Exists only inside a swap. |
 | Holder's NFT account | a Token program account of the holder holding 1 of the NFT mint, in the locked state. `create_card` and `transfer_card` always use the associated one |
@@ -321,6 +350,24 @@ A closed card's account no longer exists.
 
 The account also holds the fees not paid out yet, on top of its rent. A closed order's
 account no longer exists. A filled leg shows only as `lamports` 0; `min_out` stays.
+
+## Sell order account (217 bytes)
+
+| Offset | Size | Field | Meaning |
+|---|---|---|---|
+| 0 | 8 | discriminator | `7d1cdb961940faec` |
+| 8 | 32 | `card` | the card's address |
+| 40 | 32 | `holder` | the wallet that placed it and gets the SOL |
+| 72 | 32 | `buyer` | the only wallet that can carry it out |
+| 104 | 6 x 8 | `tokens` u64 | raw tokens to sell, per leg. 0 = sold, or nothing was ordered |
+| 152 | 6 x 8 | `min_sol` u64 | least lamports for all of that leg's `tokens` |
+| 200 | 8 | `expires_at` i64 | unix seconds. No sale at or after this time |
+| 208 | 8 | `fee_per_leg` u64 | lamports the buyer gets per sold leg |
+| 216 | 1 | `bump` | |
+
+It holds its rent and the fees not paid out yet. It never holds tokens or the SOL of a sale.
+A sold leg shows only as `tokens` 0; `min_sol` stays. How many tokens were really sold is in
+the `LegSold` event.
 
 ## Config account
 
@@ -470,6 +517,65 @@ The placer can call it at any time. Anyone can once every leg is filled or the o
 expired; before that it fails with `OrderStillOpen`. Rent and unused fees go to `holder`.
 The card does not have to exist any more.
 
+### place_sell_order(buyer: pubkey, tokens: [u64; 6], min_sol: [u64; 6], held: [u64; 6], expires_at: i64, fee_per_leg: u64)
+`holder (signer, writable), card, nft_token, config, sell_order (writable), system_program`,
+then the card's six leg accounts in leg order (read only).
+200 bytes of data with the discriminator. No token moves.
+- `tokens` is the raw amount to sell per leg, 0 to leave a leg alone. At least one leg must
+  be over zero, and every leg for sale needs a `min_sol` over zero (`ZeroAmount`).
+- `held` is the balance of each leg account as the page read it when it worked out `tokens`.
+  For a leg that is for sale, `tokens` can be at most `held`, and the card must hold at
+  least `held` at that moment (`NotHeld`). This stops an order that is signed twice, "sell
+  half" for example, from selling a second half after the first was carried out. More than
+  `held` is fine, since anyone can send a card tokens. `held` is not looked at for a leg
+  that is not for sale.
+- `expires_at` must be in the future and at most 86,400 seconds away by the chain's clock
+  (`BadExpiry`). Leave a margin.
+- The NFT must be in the signer's wallet and locked (`NotHolder`, `NftNotLocked`).
+- The holder pays the order's rent and `fee_per_leg` for each leg that is for sale.
+- One sell order per card and wallet. If one is open the instruction fails (the account
+  already exists). To replace it put `close_sell_order` in front, in the same transaction.
+
+### sell_leg(leg: u8, min_fee: u64, swap_data: bytes)
+`buyer (signer, writable), sell_order (writable), holder (writable), card (writable),
+nft_token, config, wsol_mint, card_wsol (writable), leg_account (writable), token_program,
+associated_token_program, system_program, swap_program`, then the route's accounts as in
+`swap_leg`. The route goes from the leg's token to wrapped SOL and pays into the card's
+wrapped SOL account. `holder` is the wallet in the order; it does not sign.
+Data: as in `fill_leg`.
+Sells all of the leg's tokens in the order in one go. The amount is the smaller of the
+order's `tokens` and what the leg account really holds. Build the route for that exact
+amount.
+- **The minimum.** If the card holds fewer tokens than ordered, `min_sol` shrinks in
+  proportion, rounded up. That is the only thing that lowers it. A route that takes only
+  part of the amount must still bring all of it (`MinOut`).
+- The route must take at least 1 raw token and at most the amount (`WrongSale`). Tokens it
+  leaves stay in the card.
+- **Where the SOL goes.** Exactly what the sale brought goes to the holder's wallet inside
+  the instruction, never to the buyer and never into the card's `pending`. SOL somebody sent
+  to the wrapped SOL account earlier is not counted as part of the sale; it stays with the
+  card.
+- The buyer pays the rent of the wrapped SOL account and gets it back in the same
+  instruction. The leg is then marked sold and `fee_per_leg` goes to the buyer.
+- `min_fee` as in `fill_leg` (`FeeTooLow`).
+- The checks on the card's other accounts are the same as in `swap_leg`.
+Fails with `NotHeld` when the leg is sold already, was not ordered, or is empty. Also
+`BadLeg`, `NotBuyer`, `NotHolder` (the placer does not hold the card), `NftNotLocked`,
+`WrongCard`, `OrderExpired`, and the swap codes `RouteNamesSigner`, `BadAccounts`,
+`BadSwapProgram`, `CardTampered`, `Insolvent`.
+
+### tidy_sell()
+`buyer (signer, writable), sell_order, card, nft_token, config, stray (writable),
+stray_program`. The same as `tidy`, for the buyer of a sell order. It must come before
+`close_sell_order`.
+
+### close_sell_order()
+`signer (signer), sell_order (writable), holder (writable)`. `holder` is the wallet in the
+order. The wallet that placed it can call it at any time, which cancels the order. Anyone
+can once every leg is sold or the order has expired; before that it fails with
+`OrderStillOpen`. The buyer has no right of its own to cancel. Rent and unused fees go to
+`holder`, whoever signs. The card does not have to exist any more.
+
 ### withdraw(bps: u16, skip_mask: u8)
 `holder (signer, writable), card, nft_token, config, token_program`, then for each leg
 in order `mint, card's leg account, holder's token account`, then the Token-2022
@@ -592,6 +698,9 @@ others) cannot receive a card.
 `CardTransferred {number, from, to}`,
 `OrderPlaced {number, buyer, lamports[6], min_out[6], expires_at}`. A fill emits `LegSwapped`,
 the same as a swap by the holder.
+`SellOrderPlaced {number, buyer, tokens[6], min_sol[6], expires_at}` (`66812c9eebdbd880`),
+`LegSold {number, leg, tokens, lamports}` (`4319eb8139923c86`). `tokens` and `lamports` in
+`LegSold` are what was really sold and what the holder got for it.
 
 ## Discriminators
 
@@ -614,6 +723,10 @@ First 8 bytes of the instruction data (sha256 of `global:` + name).
 | fill_leg | `4c8abdd4a12e31cf` |
 | tidy | `325b7ab4ccc0a90d` |
 | close_order | `5a67d11c073fa804` |
+| place_sell_order | `feb1b468abc24f56` |
+| sell_leg | `bfff1401f96ed0f1` |
+| tidy_sell | `bee4457e32e79814` |
+| close_sell_order | `b9dbe2af62701bda` |
 
 ## Errors (custom code = 6000 + n)
 
@@ -629,7 +742,9 @@ account named in `deposit_sharp` is not owned by the signer), 26 BadExpiry (an o
 time is not within the next day), 27 OrderExpired, 28 NotBuyer (the signer is not the
 order's buyer), 29 OrderStillOpen (only its placer can close it now), 30 OrderChanged (the
 card's waiting SOL is not what the order was signed for), 31 FeeTooLow (the order pays the
-buyer less than `min_fee`).
+buyer less than `min_fee`), 32 NotHeld (6032: the card holds fewer of a token than the sell
+order says, or there is nothing left to sell on that leg), 33 WrongSale (6033: the sale took
+no tokens, or more than the order allows).
 
 Token-2022 errors the page will meet: 17 account frozen, 67 mint paused. Offer the
 holder a withdrawal that skips that leg.
@@ -640,7 +755,7 @@ holder a withdrawal that skips that leg.
 slots. `card_tx` prints them as JSON `{transaction, bytes, accounts, signers}` with
 the transaction in base64, the number of accounts it names, and the signers in
 signature order (one, the holder, except for `transfer`: recipient then holder, and for
-`fill` and `tidy`: the buyer).
+`fill`, `tidy`, `sell` and `tidy-sell`: the buyer).
 Neither touches the network: the page reads the config account, the mint accounts,
 a recent blockhash and any lookup tables itself and passes them in.
 
@@ -658,6 +773,12 @@ card_tx place-order HOLDER CONFIG NUMBER BUYER WAIT0 .. WAIT5 MIN0 .. MIN5 EXPIR
 card_tx fill BUYER CONFIG CARD_BASE64 ORDER_BASE64 LEG MIN_FEE JUPITER_JSON BLOCKHASH --table ADDRESS=BASE64 ...
 card_tx tidy BUYER HOLDER NUMBER MINT TOKEN_PROGRAM BLOCKHASH
 card_tx close-order SIGNER HOLDER NUMBER BLOCKHASH
+card_tx ask-sell CONFIG NUMBER LEG
+card_tx read-sell-order SELL_ORDER_BASE64
+card_tx place-sell-order HOLDER CONFIG NUMBER BUYER TOKENS0 .. TOKENS5 MIN_SOL0 .. MIN_SOL5 HELD0 .. HELD5 EXPIRES_AT FEE_PER_LEG BLOCKHASH [--replace]
+card_tx sell BUYER CONFIG CARD_BASE64 SELL_ORDER_BASE64 LEG MIN_FEE JUPITER_JSON BLOCKHASH [--held N] --table ADDRESS=BASE64 ...
+card_tx tidy-sell BUYER HOLDER NUMBER MINT TOKEN_PROGRAM BLOCKHASH
+card_tx close-sell-order SIGNER HOLDER NUMBER BLOCKHASH
 card_tx withdraw HOLDER CONFIG NUMBER BPS SKIP_MASK BLOCKHASH [--make-accounts]
 card_tx close HOLDER CONFIG NUMBER BLOCKHASH [--make-accounts] [--no-burn]
 card_tx transfer HOLDER RECIPIENT CONFIG NUMBER MIN0 MIN1 MIN2 MIN3 MIN4 MIN5 MIN_PENDING BLOCKHASH [--pay LAMPORTS]
@@ -672,6 +793,13 @@ it does not know stops it.
 takes the amount and the minimum from the card and the order, and makes the same route and
 quote checks as `swap`. The minimum it checks the route against is the higher of the
 order's and the route's own.
+
+`place-sell-order` stops if nothing is for sale, a leg for sale has no minimum, or more is
+for sale than is held. `--replace` closes the holder's open sell order in front, in the same
+transaction. `sell` works like `fill`. It reads the leg's balance from the card account's
+copy, which can be out of date; `--held N` gives the leg account's real balance instead. The
+swap data must sell exactly what the program will, so use `--held` whenever a token account
+was read. It stops if the route quotes less than the order's minimum.
 
 A transaction that names more than 64 accounts (the network's limit), counting each
 address once, is refused.
@@ -768,6 +896,40 @@ The swap default compute limit is 1,000,000 units. Twelve swaps executed on copi
 mainnet accounts used 154,824 to 517,295 units, 775 to 1,161 bytes and 21 to 46
 accounts.
 
+### A sale with one signature
+
+1. The page reads the six leg token accounts (not the copy in the card) and works out
+   `tokens`: for half of a leg, half of its balance, rounded down. The balances it read are
+   `held`.
+2. It gets a fresh quote per leg, token to wrapped SOL, and sets `min_sol` to the quote less
+   the slippage the holder accepts. This number is the holder's only protection.
+3. The holder signs `place_sell_order`, once.
+4. For each leg the buyer reads the leg account again, asks Jupiter for that exact amount
+   (`card_tx ask-sell` gives the accounts: input the leg's mint, output wrapped SOL,
+   `userPublicKey` the card, `destinationTokenAccount` the card's wrapped SOL account,
+   `wrapAndUnwrapSol` false) and signs the sale. The transaction is: make an account for
+   each in-between token, `sell_leg`, `tidy_sell` for each of them. The rules for the answer
+   are those of "One leg's swap", with the two directions swapped: of the first nine
+   accounts the first is the Token program, the third the card's leg account, the fourth and
+   fifth the card's wrapped SOL account, the sixth the wrapped SOL mint.
+5. After each sale the SOL is in the holder's wallet. When every leg is sold, or the order
+   has expired, anyone can call `close_sell_order`, and the rent and unused fees go to the
+   holder.
+
+If the buyer does nothing, nothing is sold, and the tokens stay in the card. An open sell
+order blocks nothing: the holder can withdraw, hand over or close the card meanwhile. If the
+card is handed over the order stops working; it works again if the card comes back to that
+wallet before it expires. A card that was emptied leaves nothing to sell (`NotHeld`).
+
+`scripts/jupiter_route.py` asks for purchases only, so the answer for a sale, with its
+`second_quote`, has to come from somewhere else for now.
+
+Measured from six saved live Jupiter answers for card 1 (2026-12-30, kept in
+`tools/card_client/tests/fixtures/sell*.json`): 24 to 65 route accounts, 23 to 46 different
+accounts in the transaction, 618 to 689 bytes with the answer's own lookup tables. These
+answers were read and checked, not executed. No sale through the real Jupiter program has
+been run yet; the program tests use the test swap program.
+
 ### Sizes of the other transactions (bytes, limit 1,232)
 
 | Transaction | Plain | With a table of the common addresses | Accounts |
@@ -780,6 +942,10 @@ accounts.
 | create_card + place_order | 851 | | 17 |
 | top_up + place_order | 554 | | 8 |
 | fill_leg, SHARP leg (saved live answer) | 921 | | 22 |
+| place_sell_order | 788 | 760 | 14 |
+| close_sell_order + place_sell_order | 802 | 774 | 14 |
+| sell_leg, SHARP leg (saved live answer) | 944 | | 23 |
+| close_sell_order | 266 | 266 | 4 |
 | payment + transfer_card (two signatures) | 963 | 873 | 21 |
 | withdraw | 994 | 749 | 26 |
 | six wallet accounts + withdraw | 1,118 | 842 | 28 |
@@ -796,4 +962,4 @@ creation in front); withdraw 100% + close 265,106; the same with
 `burn_nft = false` 140,377. `swap_leg` with the test route 145,710 (124,593 before
 the check of the other leg addresses). The figures move by a few thousand from run
 to run with the addresses involved. `card_tx` asks for 400,000 by default,
-800,000 for `withdraw` and `close`, 1,000,000 for `swap` and `fill`.
+800,000 for `withdraw` and `close`, 1,000,000 for `swap`, `fill` and `sell`.

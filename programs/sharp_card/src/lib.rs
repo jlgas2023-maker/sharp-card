@@ -39,6 +39,17 @@
 //!   same conditions as a fill.
 //! - `close_order` (its holder at any time, anyone once it is filled or expired) closes
 //!   the order; everything in it goes to the holder.
+//! - `place_sell_order` (holder) is the same thing the other way round: it writes down,
+//!   per leg, how many tokens one named buyer may sell for the holder and the least SOL
+//!   they must bring, with an expiry at most a day away. Nothing moves yet.
+//! - `sell_leg` (the named buyer) sells one leg of a sell order, once, through ONE CPI
+//!   into the same whitelisted swap program, with the same checks around it. At most the
+//!   ordered tokens leave that leg's account and the SOL the sale brought goes straight
+//!   to the holder's wallet in the same instruction, never to the buyer and never into
+//!   the card's waiting SOL. It works only while the placer holds the card. What is not
+//!   sold stays in the card. As with a fill, anything above the signed minimum a hostile
+//!   buyer can keep.
+//! - `tidy_sell` and `close_sell_order` are `tidy` and `close_order` for a sell order.
 //! - `withdraw` (holder) moves a share, in basis points, of every holding and of the
 //!   waiting SOL to the holder. Rounded down, so rounding stays in the card.
 //! - `transfer_card` (holder and recipient both sign) moves the NFT to the recipient
@@ -103,7 +114,8 @@ pub const COLLECTION_SEED: &[u8] = b"collection";
 pub const CARD_SEED: &[u8] = b"card";
 pub const NFT_SEED: &[u8] = b"nft";
 pub const ORDER_SEED: &[u8] = b"order";
-/// An order lives at most this long.
+pub const SELL_SEED: &[u8] = b"sell";
+/// An order, to buy or to sell, lives at most this long.
 pub const MAX_ORDER_SECS: i64 = 86_400;
 
 /// The same name and symbol the metadata JSON carries, so a wallet shows one name
@@ -558,45 +570,13 @@ pub mod sharp_card {
     pub fn tidy(ctx: Context<Tidy>) -> Result<()> {
         nft_locked(&ctx.accounts.nft_token, &ctx.accounts.config.key())?;
         require!(Clock::get()?.unix_timestamp < ctx.accounts.order.expires_at, CardError::OrderExpired);
-        let card_key = ctx.accounts.card.key();
-        let stray = ctx.accounts.stray.to_account_info();
-        let cfg = &ctx.accounts.config;
-        let program = ctx.accounts.stray_program.key();
-        require!(program == token::ID || program == anchor_spl::token_2022::ID, CardError::BadAccounts);
-        let mint = {
-            let d = stray.try_borrow_data()?;
-            require!(d.len() >= TOKEN_ACCOUNT_LEN, CardError::BadAccounts);
-            Pubkey::new_from_array(d[..32].try_into().unwrap())
-        };
-        require!(mint != WSOL_MINT && !cfg.mints.contains(&mint), CardError::BadAccounts);
-        // Something is in it (a route's leftover, or dust anyone can send): leave it
-        // alone and let the rest of the transaction, the buy, go through.
-        if card_token(&stray, &program, &card_key, &mint)? != 0 {
-            return Ok(());
-        }
-        // Closing pays out every lamport. More than the rent was never the buyer's.
-        if stray.lamports() > Rent::get()?.minimum_balance(stray.data_len()) {
-            return Ok(());
-        }
-        let number = ctx.accounts.card.number.to_le_bytes();
-        let bump = [ctx.accounts.card.bump];
-        let seeds: &[&[u8]] = &[CARD_SEED, &number, &bump];
-        let buyer = ctx.accounts.buyer.to_account_info();
-        let ix = Instruction {
-            program_id: program,
-            accounts: vec![
-                AccountMeta::new(stray.key(), false),
-                AccountMeta::new(buyer.key(), false),
-                AccountMeta::new_readonly(card_key, true),
-            ],
-            data: vec![9u8],
-        };
-        invoke_signed(
-            &ix,
-            &[stray, buyer, ctx.accounts.card.to_account_info(), ctx.accounts.stray_program.to_account_info()],
-            &[seeds],
-        )?;
-        Ok(())
+        close_empty(
+            &ctx.accounts.card,
+            &ctx.accounts.config,
+            ctx.accounts.stray.to_account_info(),
+            ctx.accounts.stray_program.to_account_info(),
+            ctx.accounts.buyer.to_account_info(),
+        )
     }
 
     /// Close an order. Its holder can at any time; anyone can once every leg is filled
@@ -607,6 +587,146 @@ pub mod sharp_card {
         require!(
             ctx.accounts.signer.key() == o.holder
                 || o.lamports.iter().all(|l| *l == 0)
+                || Clock::get()?.unix_timestamp >= o.expires_at,
+            CardError::OrderStillOpen
+        );
+        Ok(())
+    }
+
+    /// Let `buyer` sell tokens out of this card for the holder. The SOL of each sale goes
+    /// straight to the holder's wallet (see `sell_leg`).
+    ///
+    /// `tokens[i]` is how many raw tokens of leg i to sell (0 for none) and `min_sol[i]`
+    /// the least lamports they must bring. `held[i]` is the leg's balance the holder read
+    /// when choosing `tokens`: the card must still hold at least that much, so an order
+    /// signed twice cannot sell a second share after the first one was carried out. More
+    /// than `held` is fine, since anyone can send a card tokens. Expiry and fee as in
+    /// `place_order`. One sell order per card and holder at a time.
+    ///
+    /// Remaining accounts: the card's six leg accounts in order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn place_sell_order<'info>(
+        ctx: Context<'info, PlaceSellOrder<'info>>,
+        buyer: Pubkey,
+        tokens: [u64; LEGS],
+        min_sol: [u64; LEGS],
+        held: [u64; LEGS],
+        expires_at: i64,
+        fee_per_leg: u64,
+    ) -> Result<()> {
+        nft_locked(&ctx.accounts.nft_token, &ctx.accounts.config.key())?;
+        let now = Clock::get()?.unix_timestamp;
+        require!(expires_at > now && expires_at - now <= MAX_ORDER_SECS, CardError::BadExpiry);
+        let card_key = ctx.accounts.card.key();
+        let holds = leg_balances(ctx.remaining_accounts, &ctx.accounts.config, &card_key, false)?;
+        let mut legs = 0u64;
+        for i in 0..LEGS {
+            if tokens[i] > 0 {
+                require!(min_sol[i] > 0, CardError::ZeroAmount);
+                require!(tokens[i] <= held[i] && held[i] <= holds[i], CardError::NotHeld);
+                legs += 1;
+            }
+        }
+        require!(legs > 0, CardError::ZeroAmount);
+        let fees = fee_per_leg.checked_mul(legs).ok_or(CardError::Overflow)?;
+        if fees > 0 {
+            anchor_lang::system_program::transfer(
+                CpiContext::new(
+                    ctx.accounts.system_program.key(),
+                    anchor_lang::system_program::Transfer {
+                        from: ctx.accounts.holder.to_account_info(),
+                        to: ctx.accounts.order.to_account_info(),
+                    },
+                ),
+                fees,
+            )?;
+        }
+        let number = ctx.accounts.card.number;
+        ctx.accounts.order.set_inner(SellOrder {
+            card: card_key,
+            holder: ctx.accounts.holder.key(),
+            buyer,
+            tokens,
+            min_sol,
+            expires_at,
+            fee_per_leg,
+            bump: ctx.bumps.order,
+        });
+        emit!(SellOrderPlaced { number, buyer, tokens, min_sol, expires_at });
+        Ok(())
+    }
+
+    /// The sell order's buyer sells leg `leg` of it: all of the leg's tokens in the
+    /// order, in one go, for at least the holder's minimum. The SOL goes to the holder's
+    /// wallet inside this instruction. If the card holds fewer tokens than ordered by now
+    /// (the holder withdrew some), what is left is sold and the minimum shrinks with it,
+    /// rounded up. A leg is sold once; its fee goes to the buyer.
+    ///
+    /// Remaining accounts, `swap_data` and `min_fee` as in `fill_leg`, for a route from
+    /// the leg's token to wrapped SOL that pays into the card's wrapped SOL account.
+    pub fn sell_leg<'info>(
+        ctx: Context<'info, SellLeg<'info>>,
+        leg: u8,
+        min_fee: u64,
+        swap_data: Vec<u8>,
+    ) -> Result<()> {
+        let l = leg as usize;
+        require!(l < LEGS, CardError::BadLeg);
+        nft_locked(&ctx.accounts.nft_token, &ctx.accounts.config.key())?;
+        let a = ctx.accounts;
+        require!(Clock::get()?.unix_timestamp < a.order.expires_at, CardError::OrderExpired);
+        require!(a.order.fee_per_leg >= min_fee, CardError::FeeTooLow);
+        let ordered = a.order.tokens[l];
+        let min_sol = a.order.min_sol[l];
+        a.order.tokens[l] = 0;
+        let fee = a.order.fee_per_leg;
+        run_sell(
+            SwapParts {
+                payer: a.buyer.to_account_info(),
+                card: &mut a.card,
+                config: &a.config,
+                wsol_mint: a.wsol_mint.to_account_info(),
+                card_wsol: a.card_wsol.to_account_info(),
+                leg_account: a.leg_account.to_account_info(),
+                token_program: a.token_program.to_account_info(),
+                system_program: a.system_program.to_account_info(),
+                swap_program: a.swap_program.to_account_info(),
+            },
+            a.holder.to_account_info(),
+            ctx.remaining_accounts,
+            l,
+            ordered,
+            min_sol,
+            swap_data,
+        )?;
+        let order_ai = a.order.to_account_info();
+        order_ai.sub_lamports(fee)?;
+        a.buyer.to_account_info().add_lamports(fee)?;
+        let rent = Rent::get()?.minimum_balance(order_ai.data_len());
+        require!(order_ai.lamports() >= rent, CardError::Insolvent);
+        Ok(())
+    }
+
+    /// `tidy`, for the buyer of a sell order.
+    pub fn tidy_sell(ctx: Context<TidySell>) -> Result<()> {
+        nft_locked(&ctx.accounts.nft_token, &ctx.accounts.config.key())?;
+        require!(Clock::get()?.unix_timestamp < ctx.accounts.order.expires_at, CardError::OrderExpired);
+        close_empty(
+            &ctx.accounts.card,
+            &ctx.accounts.config,
+            ctx.accounts.stray.to_account_info(),
+            ctx.accounts.stray_program.to_account_info(),
+            ctx.accounts.buyer.to_account_info(),
+        )
+    }
+
+    /// `close_order`, for a sell order. Its holder can at any time, which cancels it;
+    /// anyone can once every leg is sold or it has expired.
+    pub fn close_sell_order(ctx: Context<CloseSellOrder>) -> Result<()> {
+        let o = &ctx.accounts.order;
+        require!(
+            ctx.accounts.signer.key() == o.holder
+                || o.tokens.iter().all(|t| *t == 0)
                 || Clock::get()?.unix_timestamp >= o.expires_at,
             CardError::OrderStillOpen
         );
@@ -1079,14 +1199,62 @@ pub mod sharp_card {
     }
 }
 
-/// `min` for `ordered` lamports, scaled to `amount_in` of them and rounded up.
+/// `min` for `ordered` lamports (or tokens), scaled to `amount_in` of them and rounded up.
 fn scaled_min(min: u64, amount_in: u64, ordered: u64) -> Result<u64> {
     let p = (min as u128).checked_mul(amount_in as u128).ok_or(CardError::Overflow)?;
     Ok(p.div_ceil(ordered as u128) as u64)
 }
 
-/// The accounts of one swap: for `swap_leg` the payer is the holder, for `fill_leg` the
-/// order's buyer. The caller has checked who may swap, how much and for what minimum.
+/// Closes `stray`, an EMPTY token account of the card that is neither a leg account nor
+/// wrapped SOL, and pays its rent to `buyer`. One with tokens in it or with more SOL
+/// than its rent is left alone, without an error.
+fn close_empty<'info>(
+    card: &Account<'info, Card>,
+    cfg: &Config,
+    stray: AccountInfo<'info>,
+    stray_program: AccountInfo<'info>,
+    buyer: AccountInfo<'info>,
+) -> Result<()> {
+    let card_key = card.key();
+    let program = stray_program.key();
+    require!(program == token::ID || program == anchor_spl::token_2022::ID, CardError::BadAccounts);
+    let mint = {
+        let d = stray.try_borrow_data()?;
+        require!(d.len() >= TOKEN_ACCOUNT_LEN, CardError::BadAccounts);
+        Pubkey::new_from_array(d[..32].try_into().unwrap())
+    };
+    require!(mint != WSOL_MINT && !cfg.mints.contains(&mint), CardError::BadAccounts);
+    // Something is in it (a route's leftover, or dust anyone can send): leave it
+    // alone and let the rest of the transaction, the buy, go through.
+    if card_token(&stray, &program, &card_key, &mint)? != 0 {
+        return Ok(());
+    }
+    // Closing pays out every lamport. More than the rent was never the buyer's.
+    if stray.lamports() > Rent::get()?.minimum_balance(stray.data_len()) {
+        return Ok(());
+    }
+    let number = card.number.to_le_bytes();
+    let bump = [card.bump];
+    let seeds: &[&[u8]] = &[CARD_SEED, &number, &bump];
+    let ix = Instruction {
+        program_id: program,
+        accounts: vec![
+            AccountMeta::new(stray.key(), false),
+            AccountMeta::new(buyer.key(), false),
+            AccountMeta::new_readonly(card_key, true),
+        ],
+        data: vec![9u8],
+    };
+    invoke_signed(
+        &ix,
+        &[stray, buyer, card.to_account_info(), stray_program],
+        &[seeds],
+    )?;
+    Ok(())
+}
+
+/// The accounts of one swap: for `swap_leg` the payer is the holder, for `fill_leg` and
+/// `sell_leg` the order's buyer. The caller has checked who may swap, how much and for what minimum.
 struct SwapParts<'a, 'info> {
     payer: AccountInfo<'info>,
     card: &'a mut Account<'info, Card>,
@@ -1128,51 +1296,12 @@ fn run_swap<'info>(
     let seeds: &[&[u8]] = &[CARD_SEED, &number, &bump];
     let (mint, program) = (config.mints[leg], config.token_programs[leg]);
 
-    require_keys_eq!(
-        leg_ai.key(),
-        get_associated_token_address_with_program_id(&card_key, &mint, &program),
-        CardError::BadAccounts
-    );
-    require_keys_eq!(
-        wsol_ai.key(),
-        get_associated_token_address_with_program_id(&card_key, &WSOL_MINT, &token::ID),
-        CardError::BadAccounts
-    );
-    require_keys_eq!(swap_program.key(), SWAP_PROGRAM_ID, CardError::BadSwapProgram);
-    require!(swap_program.executable, CardError::BadSwapProgram);
+    check_swap_accounts(&card_key, &mint, &program, &leg_ai, &wsol_ai, &swap_program)?;
 
-    // 1. Before the swap. No account of the route may be a signer of the outer
-    //    transaction: the card's address is the only signer the swap ever sees.
+    // 1. Before the swap.
     let leg_before = card_token(&leg_ai, &program, &card_key, &mint)?;
-    let leg_bytes = leg_ai.try_borrow_data()?.to_vec();
-    let mut others: Vec<(usize, Pubkey, Vec<u8>)> = Vec::new();
-    let mut known = vec![false; route.len()];
-    // The addresses of the card's other five leg accounts. Nothing but the card's
-    // own token account may ever sit at one of them.
-    let mut other_legs: Vec<(Pubkey, Pubkey, Pubkey)> = Vec::with_capacity(LEGS - 1);
-    for j in (0..LEGS).filter(|j| *j != leg) {
-        let (m, p) = (config.mints[j], config.token_programs[j]);
-        other_legs.push((get_associated_token_address_with_program_id(&card_key, &m, &p), m, p));
-    }
-    for (i, a) in route.iter().enumerate() {
-        require!(!a.is_signer, CardError::RouteNamesSigner);
-        if a.key() == leg_ai.key() || a.key() == wsol_ai.key() {
-            continue;
-        }
-        // Another leg's address. A route has no business there: if the account
-        // does not exist yet the swap could make it and hand it to someone else,
-        // which would leave the card unable to close or change hands. If it
-        // exists it must be the card's, and it is compared byte for byte below.
-        if let Some((_, m, p)) = other_legs.iter().find(|(k, _, _)| *k == a.key()) {
-            require!(!a.data_is_empty(), CardError::BadAccounts);
-            card_token(a, p, &card_key, m)?;
-        }
-        // Every other token account of this card that the swap could reach.
-        if card_owned(a, &card_key)? {
-            others.push((i, *a.owner, a.try_borrow_data()?.to_vec()));
-            known[i] = true;
-        }
-    }
+    let (leg_bytes, leg_lamports) = (leg_ai.try_borrow_data()?.to_vec(), leg_ai.lamports());
+    let guard = RouteGuard::before(route, config, leg, &card_key, &leg_ai.key(), &wsol_ai.key())?;
 
     // 2. Wrap `amount_in`. The wrapped SOL account exists only inside this
     //    instruction; the payer (the holder, or an order's buyer) fronts
@@ -1207,15 +1336,7 @@ fn run_swap<'info>(
 
     // 3. One CPI into the whitelisted swap program, signed by the card's address
     //    and by nothing else.
-    let metas: Vec<AccountMeta> = route
-        .iter()
-        .map(|a| AccountMeta { pubkey: a.key(), is_signer: a.key() == card_key, is_writable: a.is_writable })
-        .collect();
-    let ix = Instruction { program_id: SWAP_PROGRAM_ID, accounts: metas, data: swap_data };
-    let mut infos: Vec<AccountInfo> = route.to_vec();
-    infos.push(card_ai.clone());
-    infos.push(swap_program);
-    invoke_signed(&ix, &infos, &[seeds])?;
+    call_swap(route, &card_ai, swap_program, swap_data, seeds)?;
 
     // 4. What the swap did.
     let wsol_after = card_token(&wsol_ai, &token::ID, &card_key, &WSOL_MINT)?;
@@ -1224,54 +1345,8 @@ fn run_swap<'info>(
     let leg_after = card_token(&leg_ai, &program, &card_key, &mint)?;
     let out = leg_after.checked_sub(leg_before).ok_or(CardError::CardTampered)?;
     require!(out > 0 && out >= min_out, CardError::MinOut);
-    // Nothing but the amount may differ in the leg account (no new extension, no
-    // changed state), and every other card account must be byte for byte the same.
-    {
-        let now = leg_ai.try_borrow_data()?;
-        require!(
-            now.len() == leg_bytes.len() && now[..64] == leg_bytes[..64] && now[72..] == leg_bytes[72..],
-            CardError::CardTampered
-        );
-    }
-    let leg_mints = config.mints;
-    for (i, owner, bytes) in others {
-        let a = &route[i];
-        require_keys_eq!(*a.owner, owner, CardError::CardTampered);
-        let now = a.try_borrow_data()?;
-        require!(now.len() == bytes.len(), CardError::CardTampered);
-        if leg_mints.iter().any(|m| m.as_ref() == &bytes[..32]) {
-            // Another leg's account.
-            require!(now[..] == bytes[..], CardError::CardTampered);
-        } else {
-            // An account for an in-between token of a route with several steps
-            // (SOL to USDC to the stock token, say). It may end with more than it
-            // started with, never with less, and nothing else in it may change.
-            // `sweep` gives such an account, and what is in it, back to the holder.
-            require!(now[..64] == bytes[..64] && now[72..] == bytes[72..], CardError::CardTampered);
-            let (was, is) = (
-                u64::from_le_bytes(bytes[64..72].try_into().unwrap()),
-                u64::from_le_bytes(now[64..72].try_into().unwrap()),
-            );
-            require!(is >= was, CardError::CardTampered);
-        }
-    }
-    // An account the swap itself made (or handed to the card) was not in the list
-    // above. If it is now a token account of the card it must be the card's alone:
-    // `card_owned` fails on a delegate or a close authority.
-    for (i, a) in route.iter().enumerate() {
-        if a.key() == leg_ai.key() || a.key() == wsol_ai.key() {
-            continue;
-        }
-        // Whatever is at another leg's address now is the card's token account
-        // for that leg and nothing else, whoever owns the bytes.
-        if let Some((_, m, p)) = other_legs.iter().find(|(k, _, _)| *k == a.key()) {
-            card_token(a, p, &card_key, m)?;
-        }
-        if known[i] {
-            continue;
-        }
-        card_owned(a, &card_key)?;
-    }
+    only_amount_changed(&leg_ai, &leg_bytes, leg_lamports)?;
+    guard.after(route, config)?;
 
     // 5. Unwrap: closing the wrapped SOL account sends what is left, and its rent,
     //    back to the card. The rent goes back to the payer who fronted it.
@@ -1293,6 +1368,263 @@ fn run_swap<'info>(
     solvent(card, &card_ai)?;
     emit!(LegSwapped { number: card.number, leg: leg as u8, lamports: spent, tokens: out });
     Ok(())
+}
+
+/// Sells `ordered` raw tokens of leg `leg`, or all of it if the card holds less by now,
+/// and pays the SOL to `holder`. The mirror of `run_swap`.
+fn run_sell<'info>(
+    parts: SwapParts<'_, 'info>,
+    holder_ai: AccountInfo<'info>,
+    route: &[AccountInfo<'info>],
+    leg: usize,
+    ordered: u64,
+    min_sol: u64,
+    swap_data: Vec<u8>,
+) -> Result<()> {
+    let SwapParts {
+        payer: payer_ai,
+        card,
+        config,
+        wsol_mint,
+        card_wsol: wsol_ai,
+        leg_account: leg_ai,
+        token_program,
+        system_program: system_ai,
+        swap_program,
+    } = parts;
+    let card_key = card.key();
+    let card_ai = card.to_account_info();
+    let number = card.number.to_le_bytes();
+    let bump = [card.bump];
+    let seeds: &[&[u8]] = &[CARD_SEED, &number, &bump];
+    let (mint, program) = (config.mints[leg], config.token_programs[leg]);
+    check_swap_accounts(&card_key, &mint, &program, &leg_ai, &wsol_ai, &swap_program)?;
+
+    // 1. Before the swap: how much is sold, for what minimum.
+    let leg_before = card_token(&leg_ai, &program, &card_key, &mint)?;
+    let amount = ordered.min(leg_before);
+    require!(amount > 0, CardError::NotHeld);
+    let min_sol = scaled_min(min_sol, amount, ordered)?;
+    let (leg_bytes, leg_lamports) = (leg_ai.try_borrow_data()?.to_vec(), leg_ai.lamports());
+    let guard = RouteGuard::before(route, config, leg, &card_key, &leg_ai.key(), &wsol_ai.key())?;
+
+    // 2. The wrapped SOL account the route pays into exists only inside this
+    //    instruction; the buyer fronts its rent and gets it back below. If one is
+    //    there already, SOL sent to it is counted before the swap, so that a route
+    //    cannot pass it off as its own.
+    let existed = !wsol_ai.data_is_empty();
+    if existed {
+        card_token(&wsol_ai, &token::ID, &card_key, &WSOL_MINT)?;
+        token::sync_native(CpiContext::new(token::ID, token::SyncNative { account: wsol_ai.clone() }))?;
+    } else {
+        associated_token::create(CpiContext::new(
+            associated_token::ID,
+            associated_token::Create {
+                payer: payer_ai.clone(),
+                associated_token: wsol_ai.clone(),
+                authority: card_ai.clone(),
+                mint: wsol_mint,
+                system_program: system_ai,
+                token_program,
+            },
+        ))?;
+    }
+    let wsol_before = card_token(&wsol_ai, &token::ID, &card_key, &WSOL_MINT)?;
+
+    // 3. One CPI into the whitelisted swap program.
+    call_swap(route, &card_ai, swap_program, swap_data, seeds)?;
+
+    // 4. What the swap did. The card's address signed for the whole leg account, so
+    //    the balance itself says how much was taken.
+    let leg_after = card_token(&leg_ai, &program, &card_key, &mint)?;
+    let sold = leg_before.checked_sub(leg_after).ok_or(CardError::WrongSale)?;
+    require!(sold > 0 && sold <= amount, CardError::WrongSale);
+    let wsol_after = card_token(&wsol_ai, &token::ID, &card_key, &WSOL_MINT)?;
+    let out = wsol_after.checked_sub(wsol_before).ok_or(CardError::CardTampered)?;
+    require!(out > 0 && out >= min_sol, CardError::MinOut);
+    only_amount_changed(&leg_ai, &leg_bytes, leg_lamports)?;
+    guard.after(route, config)?;
+
+    // 5. Unwrap into the card, then pass exactly what the sale brought to the holder.
+    //    Anything that was in the account before stays in the card.
+    token::close_account(CpiContext::new_with_signer(
+        token::ID,
+        token::CloseAccount { account: wsol_ai, destination: card_ai.clone(), authority: card_ai.clone() },
+        &[seeds],
+    ))?;
+    if !existed {
+        let rent = Rent::get()?.minimum_balance(TOKEN_ACCOUNT_LEN);
+        card_ai.sub_lamports(rent)?;
+        payer_ai.add_lamports(rent)?;
+    }
+    card_ai.sub_lamports(out)?;
+    holder_ai.add_lamports(out)?;
+
+    // 6. Books. The waiting SOL is untouched and still all there.
+    card.amounts[leg] = leg_after;
+    solvent(card, &card_ai)?;
+    emit!(LegSold { number: card.number, leg: leg as u8, tokens: sold, lamports: out });
+    Ok(())
+}
+
+/// The leg account and the wrapped SOL account are the card's own associated accounts,
+/// and the swap program is the whitelisted one.
+fn check_swap_accounts(
+    card_key: &Pubkey,
+    mint: &Pubkey,
+    program: &Pubkey,
+    leg_ai: &AccountInfo,
+    wsol_ai: &AccountInfo,
+    swap_program: &AccountInfo,
+) -> Result<()> {
+    require_keys_eq!(
+        leg_ai.key(),
+        get_associated_token_address_with_program_id(card_key, mint, program),
+        CardError::BadAccounts
+    );
+    require_keys_eq!(
+        wsol_ai.key(),
+        get_associated_token_address_with_program_id(card_key, &WSOL_MINT, &token::ID),
+        CardError::BadAccounts
+    );
+    require_keys_eq!(swap_program.key(), SWAP_PROGRAM_ID, CardError::BadSwapProgram);
+    require!(swap_program.executable, CardError::BadSwapProgram);
+    Ok(())
+}
+
+/// Calls the whitelisted swap program once, signed by the card's address and by nothing
+/// else.
+fn call_swap<'info>(
+    route: &[AccountInfo<'info>],
+    card_ai: &AccountInfo<'info>,
+    swap_program: AccountInfo<'info>,
+    swap_data: Vec<u8>,
+    seeds: &[&[u8]],
+) -> Result<()> {
+    let metas: Vec<AccountMeta> = route
+        .iter()
+        .map(|a| AccountMeta { pubkey: a.key(), is_signer: a.key() == *card_ai.key, is_writable: a.is_writable })
+        .collect();
+    let ix = Instruction { program_id: SWAP_PROGRAM_ID, accounts: metas, data: swap_data };
+    let mut infos: Vec<AccountInfo> = route.to_vec();
+    infos.push(card_ai.clone());
+    infos.push(swap_program);
+    invoke_signed(&ix, &infos, &[seeds])?;
+    Ok(())
+}
+
+/// Nothing but the amount may differ from `before` in a token account: no new
+/// extension, no changed state. Nor may it hold less SOL: a route could close it and make
+/// it again just the same, to keep what it held above its rent.
+fn only_amount_changed(ai: &AccountInfo, before: &[u8], lamports: u64) -> Result<()> {
+    require!(ai.lamports() >= lamports, CardError::CardTampered);
+    let now = ai.try_borrow_data()?;
+    require!(
+        now.len() == before.len() && now[..64] == before[..64] && now[72..] == before[72..],
+        CardError::CardTampered
+    );
+    Ok(())
+}
+
+/// What a route could reach of the card before a swap, to compare with afterwards. The
+/// traded leg's account and the wrapped SOL account are checked by the caller.
+struct RouteGuard {
+    card_key: Pubkey,
+    leg_key: Pubkey,
+    wsol_key: Pubkey,
+    /// The card's other token accounts in the route: place, owner program, bytes, SOL.
+    others: Vec<(usize, Pubkey, Vec<u8>, u64)>,
+    known: Vec<bool>,
+    /// The card's other five leg accounts: address, mint, token program.
+    other_legs: Vec<(Pubkey, Pubkey, Pubkey)>,
+}
+
+impl RouteGuard {
+    /// Also fails if an account of the route signs the outer transaction: the card's
+    /// address is the only signer the swap ever sees.
+    fn before(
+        route: &[AccountInfo],
+        config: &Config,
+        leg: usize,
+        card_key: &Pubkey,
+        leg_key: &Pubkey,
+        wsol_key: &Pubkey,
+    ) -> Result<Self> {
+        let mut others: Vec<(usize, Pubkey, Vec<u8>, u64)> = Vec::new();
+        let mut known = vec![false; route.len()];
+        // The addresses of the card's other five leg accounts. Nothing but the card's
+        // own token account may ever sit at one of them.
+        let mut other_legs: Vec<(Pubkey, Pubkey, Pubkey)> = Vec::with_capacity(LEGS - 1);
+        for j in (0..LEGS).filter(|j| *j != leg) {
+            let (m, p) = (config.mints[j], config.token_programs[j]);
+            other_legs.push((get_associated_token_address_with_program_id(card_key, &m, &p), m, p));
+        }
+        for (i, a) in route.iter().enumerate() {
+            require!(!a.is_signer, CardError::RouteNamesSigner);
+            if a.key() == *leg_key || a.key() == *wsol_key {
+                continue;
+            }
+            // Another leg's address. A route has no business there: if the account
+            // does not exist yet the swap could make it and hand it to someone else,
+            // which would leave the card unable to close or change hands. If it
+            // exists it must be the card's, and it is compared byte for byte below.
+            if let Some((_, m, p)) = other_legs.iter().find(|(k, _, _)| *k == a.key()) {
+                require!(!a.data_is_empty(), CardError::BadAccounts);
+                card_token(a, p, card_key, m)?;
+            }
+            // Every other token account of this card that the swap could reach.
+            if card_owned(a, card_key)? {
+                others.push((i, *a.owner, a.try_borrow_data()?.to_vec(), a.lamports()));
+                known[i] = true;
+            }
+        }
+        Ok(Self { card_key: *card_key, leg_key: *leg_key, wsol_key: *wsol_key, others, known, other_legs })
+    }
+
+    /// Every one of the card's other accounts is as it was.
+    fn after(&self, route: &[AccountInfo], config: &Config) -> Result<()> {
+        let leg_mints = config.mints;
+        for (i, owner, bytes, lamports) in &self.others {
+            let a = &route[*i];
+            require_keys_eq!(*a.owner, *owner, CardError::CardTampered);
+            require!(a.lamports() >= *lamports, CardError::CardTampered);
+            let now = a.try_borrow_data()?;
+            require!(now.len() == bytes.len(), CardError::CardTampered);
+            if leg_mints.iter().any(|m| m.as_ref() == &bytes[..32]) {
+                // Another leg's account.
+                require!(now[..] == bytes[..], CardError::CardTampered);
+            } else {
+                // An account for an in-between token of a route with several steps
+                // (SOL to USDC to the stock token, say). It may end with more than it
+                // started with, never with less, and nothing else in it may change.
+                // `sweep` gives such an account, and what is in it, back to the holder.
+                require!(now[..64] == bytes[..64] && now[72..] == bytes[72..], CardError::CardTampered);
+                let (was, is) = (
+                    u64::from_le_bytes(bytes[64..72].try_into().unwrap()),
+                    u64::from_le_bytes(now[64..72].try_into().unwrap()),
+                );
+                require!(is >= was, CardError::CardTampered);
+            }
+        }
+        // An account the swap itself made (or handed to the card) was not in the list
+        // above. If it is now a token account of the card it must be the card's alone:
+        // `card_owned` fails on a delegate or a close authority.
+        for (i, a) in route.iter().enumerate() {
+            if a.key() == self.leg_key || a.key() == self.wsol_key {
+                continue;
+            }
+            // Whatever is at another leg's address now is the card's token account
+            // for that leg and nothing else, whoever owns the bytes.
+            if let Some((_, m, p)) = self.other_legs.iter().find(|(k, _, _)| *k == a.key()) {
+                card_token(a, p, &self.card_key, m)?;
+            }
+            if self.known[i] {
+                continue;
+            }
+            card_owned(a, &self.card_key)?;
+        }
+        Ok(())
+    }
 }
 
 /// `x * bps / 10_000`, rounded down.
@@ -1659,6 +1991,25 @@ pub struct Order {
     pub bump: u8,
 }
 
+/// A holder's standing instruction to one buyer to sell tokens out of the card. It holds
+/// no tokens or SOL of the card, only its own rent and the fees set aside for the buyer.
+#[account]
+#[derive(InitSpace)]
+pub struct SellOrder {
+    pub card: Pubkey,
+    /// Who placed it and who gets the SOL. It works only while this wallet holds the card.
+    pub holder: Pubkey,
+    /// The only address that can carry it out.
+    pub buyer: Pubkey,
+    /// Raw tokens still to sell, per leg. 0 once sold.
+    pub tokens: [u64; LEGS],
+    /// The least lamports each leg must bring for the tokens it was placed with.
+    pub min_sol: [u64; LEGS],
+    pub expires_at: i64,
+    pub fee_per_leg: u64,
+    pub bump: u8,
+}
+
 #[derive(Accounts)]
 pub struct Initialize<'info> {
     /// The program's upgrade authority.
@@ -1948,6 +2299,119 @@ pub struct CloseOrder<'info> {
 }
 
 #[derive(Accounts)]
+pub struct PlaceSellOrder<'info> {
+    #[account(mut)]
+    pub holder: Signer<'info>,
+    #[account(seeds = [CARD_SEED, &card.number.to_le_bytes()], bump = card.bump)]
+    pub card: Box<Account<'info, Card>>,
+    #[account(
+        constraint = nft_token.mint == card.nft_mint @ CardError::NotHolder,
+        constraint = nft_token.owner == holder.key() @ CardError::NotHolder,
+        constraint = nft_token.amount == 1 @ CardError::NotHolder
+    )]
+    pub nft_token: Box<Account<'info, token::TokenAccount>>,
+    #[account(seeds = [CONFIG_SEED], bump = config.bump)]
+    pub config: Box<Account<'info, Config>>,
+    #[account(
+        init,
+        payer = holder,
+        space = 8 + SellOrder::INIT_SPACE,
+        seeds = [SELL_SEED, card.key().as_ref(), holder.key().as_ref()],
+        bump
+    )]
+    pub order: Box<Account<'info, SellOrder>>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct SellLeg<'info> {
+    #[account(mut)]
+    pub buyer: Signer<'info>,
+    #[account(
+        mut,
+        has_one = buyer @ CardError::NotBuyer,
+        has_one = card @ CardError::WrongCard,
+        has_one = holder @ CardError::NotHolder,
+        seeds = [SELL_SEED, card.key().as_ref(), order.holder.as_ref()],
+        bump = order.bump
+    )]
+    pub order: Box<Account<'info, SellOrder>>,
+    /// CHECK: the wallet that placed the order; gets the SOL of the sale.
+    #[account(mut)]
+    pub holder: UncheckedAccount<'info>,
+    #[account(mut, seeds = [CARD_SEED, &card.number.to_le_bytes()], bump = card.bump)]
+    pub card: Box<Account<'info, Card>>,
+    /// The card's NFT, still with the wallet that placed the order.
+    #[account(
+        constraint = nft_token.mint == card.nft_mint @ CardError::NotHolder,
+        constraint = nft_token.owner == order.holder @ CardError::NotHolder,
+        constraint = nft_token.amount == 1 @ CardError::NotHolder
+    )]
+    pub nft_token: Box<Account<'info, token::TokenAccount>>,
+    #[account(seeds = [CONFIG_SEED], bump = config.bump)]
+    pub config: Box<Account<'info, Config>>,
+    /// CHECK: the wrapped SOL mint.
+    #[account(address = WSOL_MINT)]
+    pub wsol_mint: UncheckedAccount<'info>,
+    /// CHECK: the card's wrapped SOL account; address checked in `run_sell`.
+    #[account(mut)]
+    pub card_wsol: UncheckedAccount<'info>,
+    /// CHECK: the card's token account for this leg; checked in `run_sell`.
+    #[account(mut)]
+    pub leg_account: UncheckedAccount<'info>,
+    pub token_program: Program<'info, Token>,
+    pub associated_token_program: Program<'info, AssociatedToken>,
+    pub system_program: Program<'info, System>,
+    /// CHECK: must equal SWAP_PROGRAM_ID; checked in `run_sell`.
+    pub swap_program: UncheckedAccount<'info>,
+}
+
+#[derive(Accounts)]
+pub struct TidySell<'info> {
+    #[account(mut)]
+    pub buyer: Signer<'info>,
+    #[account(
+        has_one = buyer @ CardError::NotBuyer,
+        has_one = card @ CardError::WrongCard,
+        seeds = [SELL_SEED, card.key().as_ref(), order.holder.as_ref()],
+        bump = order.bump
+    )]
+    pub order: Box<Account<'info, SellOrder>>,
+    #[account(seeds = [CARD_SEED, &card.number.to_le_bytes()], bump = card.bump)]
+    pub card: Box<Account<'info, Card>>,
+    /// The card's NFT, still with the wallet that placed the order.
+    #[account(
+        constraint = nft_token.mint == card.nft_mint @ CardError::NotHolder,
+        constraint = nft_token.owner == order.holder @ CardError::NotHolder,
+        constraint = nft_token.amount == 1 @ CardError::NotHolder
+    )]
+    pub nft_token: Box<Account<'info, token::TokenAccount>>,
+    #[account(seeds = [CONFIG_SEED], bump = config.bump)]
+    pub config: Box<Account<'info, Config>>,
+    /// CHECK: an empty token account owned by the card; checked in the handler.
+    #[account(mut)]
+    pub stray: UncheckedAccount<'info>,
+    /// CHECK: the token program that owns `stray`; checked in the handler.
+    pub stray_program: UncheckedAccount<'info>,
+}
+
+#[derive(Accounts)]
+pub struct CloseSellOrder<'info> {
+    pub signer: Signer<'info>,
+    #[account(
+        mut,
+        close = holder,
+        has_one = holder @ CardError::NotHolder,
+        seeds = [SELL_SEED, order.card.as_ref(), order.holder.as_ref()],
+        bump = order.bump
+    )]
+    pub order: Account<'info, SellOrder>,
+    /// CHECK: the wallet that placed the order; gets everything in it.
+    #[account(mut)]
+    pub holder: UncheckedAccount<'info>,
+}
+
+#[derive(Accounts)]
 pub struct Withdraw<'info> {
     #[account(mut)]
     pub holder: Signer<'info>,
@@ -2118,6 +2582,24 @@ pub struct LegSwapped {
 }
 
 #[event]
+pub struct SellOrderPlaced {
+    pub number: u64,
+    pub buyer: Pubkey,
+    pub tokens: [u64; LEGS],
+    pub min_sol: [u64; LEGS],
+    pub expires_at: i64,
+}
+
+#[event]
+pub struct LegSold {
+    pub number: u64,
+    pub leg: u8,
+    pub tokens: u64,
+    /// What the sale brought. All of it went to the holder.
+    pub lamports: u64,
+}
+
+#[event]
 pub struct Withdrawn {
     pub number: u64,
     pub bps: u16,
@@ -2204,4 +2686,8 @@ pub enum CardError {
     OrderChanged,
     #[msg("the order pays the buyer less per leg than the fill asks for")]
     FeeTooLow,
+    #[msg("the card holds fewer tokens than the sell order was made for")]
+    NotHeld,
+    #[msg("the swap took more tokens than ordered, or put some in")]
+    WrongSale,
 }

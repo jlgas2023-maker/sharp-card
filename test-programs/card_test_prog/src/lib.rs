@@ -14,6 +14,7 @@
 //!      5 Close  account, destination                       signer = account 0
 //!      6 Reenter program, n, account..., len u16, data     calls another program
 //!      7 SystemTake amount u64, to                          system transfer from account 0
+//!      8 SystemGive amount u64, to                          system transfer from the pool
 //!
 //! 2. A Token-2022 transfer hook (`Execute`). It refuses if any account it is handed
 //!    is a signer. With no extra account it allows the transfer. If the first extra
@@ -168,6 +169,11 @@ pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Pr
                 let amount = r.u64()?;
                 let to = at(accounts, r.idx()?)?;
                 invoke(&system_instruction::transfer(auth, to.key, amount), accounts)?;
+            }
+            8 => {
+                let amount = r.u64()?;
+                let to = at(accounts, r.idx()?)?;
+                invoke_signed(&system_instruction::transfer(pool, to.key, amount), accounts, &[seeds])?;
             }
             _ => return Err(ProgramError::InvalidInstructionData),
         }

@@ -33,7 +33,7 @@ class Chain:
                     keys.append(program)
             every = keys + loaded
             for name, rest, card, program in ixs:
-                accs = [0] * 6
+                accs = [0] * 8
                 accs[lib.CARD_AT[name]] = every.index(card)
                 out.append({"programIdIndex": every.index(program), "accounts": accs, "data": lib.b58(disc(name) + rest)})
             s = f"sig{i}"
@@ -51,7 +51,8 @@ class Chain:
 
 MAKE = [ix("create_card"), ix("place_order")]
 FILLS = [[fill(i)] for i in range(6)]
-END = [[ix("withdraw", FULL)], [ix("close_card")]]
+SALE = [[ix("place_sell_order")], [ix("sell_leg", b"\0" + bytes(12))]]
+END = [*SALE, [ix("withdraw", FULL)], [ix("close_card")]]
 
 
 class TestCard(unittest.TestCase):
@@ -71,9 +72,9 @@ class TestCard(unittest.TestCase):
         self.assertIsNone(self.go(MAKE, *FILLS, *END))
 
     def test_everything_shared_or_split(self):
-        self.assertIsNone(self.go(MAKE, [f[0] for f in FILLS], [END[0][0], END[1][0]]))
+        self.assertIsNone(self.go(MAKE, [f[0] for f in FILLS], [e[0] for e in END]))
         self.assertIsNone(self.go([ix("create_card")], [ix("place_order")], *reversed(FILLS), *END))
-        self.assertIsNone(self.go(MAKE + [f[0] for f in FILLS] + [END[0][0], END[1][0]]))
+        self.assertIsNone(self.go(MAKE + [f[0] for f in FILLS] + [e[0] for e in END]))
 
     def test_card_in_a_lookup_table(self):
         self.assertIsNone(self.go(MAKE, *[(2000 + i, f, None, True) for i, f in enumerate(FILLS)], *END))
@@ -81,8 +82,10 @@ class TestCard(unittest.TestCase):
     def test_missing_parts(self):
         self.no("no new card", [ix("place_order")], *FILLS, *END)
         self.no("no order", [ix("create_card")], *FILLS, *END)
-        self.no("no withdrawal", MAKE, *FILLS, END[1])
-        self.no("not closed", MAKE, *FILLS, END[0])
+        self.no("no withdrawal", MAKE, *FILLS, *SALE, END[-1])
+        self.no("not closed", MAKE, *FILLS, *END[:-1])
+        self.no("no one-signature sale", MAKE, *FILLS, SALE[1], *END[2:])
+        self.no("no token sold", MAKE, *FILLS, SALE[0], *END[2:])
         for i in range(6):
             self.no("5 of the 6", MAKE, *FILLS[:i], *FILLS[i + 1 :], *END)
         self.no("5 of the 6", MAKE, *FILLS[:5], FILLS[0], *END)
@@ -105,9 +108,9 @@ class TestCard(unittest.TestCase):
         self.no("5 of the 6", MAKE, *FILLS[:5], [fill(5, program=ALT)], *END)
 
     def test_a_part_or_early_withdrawal_does_not_count(self):
-        self.no("no withdrawal", MAKE, *FILLS, [ix("withdraw", (9_999).to_bytes(2, "little") + b"\0")], END[1])
-        self.no("no withdrawal", MAKE, *FILLS, [ix("withdraw", FULL[:2] + b"\1")], END[1])
-        self.no("no withdrawal", MAKE, *FILLS[:5], END[0], FILLS[5], END[1])
+        self.no("no withdrawal", MAKE, *FILLS, *SALE, [ix("withdraw", (9_999).to_bytes(2, "little") + b"\0")], END[-1])
+        self.no("no withdrawal", MAKE, *FILLS, *SALE, [ix("withdraw", FULL[:2] + b"\1")], END[-1])
+        self.no("no withdrawal", MAKE, *FILLS[:5], *SALE, END[2], FILLS[5], END[-1])
 
     def test_base58(self):
         for a in (PROGRAM, lib.TOKEN, lib.LOADER, "11111111111111111111111111111111"):

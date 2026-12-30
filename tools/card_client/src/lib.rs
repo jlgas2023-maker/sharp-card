@@ -6,7 +6,7 @@
 //! gets back instructions or a base64 transaction with empty signature slots.
 //!
 //! What it refuses to build is as much a part of it as what it builds: see
-//! [`route_from_jupiter`], [`check_quotes`], [`unsigned_tx_for`] and [`hook_metas`].
+//! [`route_from_jupiter`], [`sell_route_from_jupiter`], [`check_quotes`], [`unsigned_tx_for`] and [`hook_metas`].
 
 use {
     anchor_lang::{
@@ -87,6 +87,12 @@ pub fn order(number: u64, holder: &Pubkey) -> Pubkey {
     Pubkey::find_program_address(&[b"order", card(number).as_ref(), holder.as_ref()], &PROGRAM_ID).0
 }
 
+/// The one sell order `holder` can have open on card `number`. An [`order`] can be open
+/// beside it.
+pub fn sell_order(number: u64, holder: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(&[sharp_card::SELL_SEED, card(number).as_ref(), holder.as_ref()], &PROGRAM_ID).0
+}
+
 /// The six mints and their token programs, as stored in the config account.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Legs {
@@ -145,6 +151,36 @@ impl OrderView {
     }
 }
 
+/// A sell order account, decoded: which buyer may sell how much of each leg, for at
+/// least how much SOL, until when.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SellOrderView {
+    pub card: Pubkey,
+    pub holder: Pubkey,
+    pub buyer: Pubkey,
+    /// Raw tokens to sell, per leg. 0 for a leg not ordered and for one already sold.
+    pub tokens: [u64; LEGS],
+    /// The least lamports each leg must bring for the tokens it was placed with.
+    pub min_sol: [u64; LEGS],
+    pub expires_at: i64,
+    pub fee_per_leg: u64,
+}
+impl SellOrderView {
+    /// What `sell_leg` will do for leg `leg` of a card whose account for that leg holds
+    /// `held` raw tokens: the most it hands to the swap and the least lamports it
+    /// accepts, worked out as the program does. `None` if there is nothing to sell. The
+    /// minimum shrinks only when the card holds less than was ordered; a route that takes
+    /// only part of the tokens still has to bring all of it.
+    pub fn sale(&self, leg: usize, held: u64) -> Option<(u64, u64)> {
+        let ordered = self.tokens[leg];
+        let amount = ordered.min(held);
+        if amount == 0 {
+            return None;
+        }
+        Some((amount, (self.min_sol[leg] as u128 * amount as u128).div_ceil(ordered as u128) as u64))
+    }
+}
+
 fn u64_at(d: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(d[o..o + 8].try_into().unwrap())
 }
@@ -186,6 +222,24 @@ pub fn decode_order(d: &[u8]) -> Result<OrderView, String> {
         buyer: key_at(d, 72),
         lamports: six(d, 104),
         min_out: six(d, 152),
+        expires_at: u64_at(d, 200) as i64,
+        fee_per_leg: u64_at(d, 208),
+    })
+}
+
+/// Decodes a sell order account's data. As long as a card and an order; only the first
+/// eight bytes tell the three apart.
+pub fn decode_sell_order(d: &[u8]) -> Result<SellOrderView, String> {
+    use anchor_lang::Discriminator;
+    if d.len() != 217 || d[..8] != *sharp_card::SellOrder::DISCRIMINATOR {
+        return Err("not a sell order account".into());
+    }
+    Ok(SellOrderView {
+        card: key_at(d, 8),
+        holder: key_at(d, 40),
+        buyer: key_at(d, 72),
+        tokens: six(d, 104),
+        min_sol: six(d, 152),
         expires_at: u64_at(d, 200) as i64,
         fee_per_leg: u64_at(d, 208),
     })
@@ -352,10 +406,11 @@ pub struct Route {
     /// while the swap runs; [`swap_leg_ixs`] makes them before the swap and sweeps
     /// them back to the holder after it.
     pub between: Vec<(Pubkey, Pubkey)>,
-    /// Lamports the route spends, read from the instruction itself.
+    /// What the route spends, read from the instruction itself: lamports for a purchase,
+    /// raw units of the leg's token for a sale.
     pub in_amount: u64,
-    /// Raw units of the leg's token the route was quoted to pay, read from the
-    /// instruction itself.
+    /// What the route was quoted to pay, read from the instruction itself: raw units of
+    /// the leg's token for a purchase, lamports for a sale.
     pub quoted_out: u64,
     /// The slippage the route itself allows, in bps, read from the instruction.
     pub slippage_bps: u16,
@@ -375,6 +430,13 @@ pub fn jupiter_ask(number: u64, leg: usize, legs: &Legs) -> JupiterAsk {
         user_public_key: c,
         destination_token_account: ata(&c, &legs.mints[leg], &legs.programs[leg]),
     }
+}
+
+/// [`jupiter_ask`] for a sale: the leg's token in, wrapped SOL out, into the card's
+/// wrapped SOL account. `sell_leg` makes that account and pays it out to the holder.
+pub fn jupiter_ask_sell(number: u64, leg: usize, legs: &Legs) -> JupiterAsk {
+    let c = card(number);
+    JupiterAsk { input_mint: legs.mints[leg], output_mint: WSOL_MINT, user_public_key: c, destination_token_account: ata(&c, &WSOL_MINT, &TOKEN) }
 }
 
 /// Reads the answer of Jupiter's `swap-instructions` endpoint and keeps only what the
@@ -459,6 +521,30 @@ fn route_plan_end(data: &[u8]) -> Result<Option<usize>, String> {
 /// are then read from the last 19 bytes on trust. The card program's own limits
 /// (`amount_in`, `min_out`) hold either way.
 pub fn route_from_jupiter_with(json: &str, number: u64, leg: usize, legs: &Legs, allow_unknown_pools: bool) -> Result<Route, String> {
+    read_route(json, number, leg, legs, Side::Buy, allow_unknown_pools)
+}
+
+/// [`route_from_jupiter`] for a sale. The same checks, with the fixed accounts the other
+/// way round: the Token program (that of the wrapped SOL paid out), the card, the card's
+/// account for this leg, the card's wrapped SOL account twice, the wrapped SOL mint, then
+/// as before. Live answers for all six legs are laid out so (tests/fixtures).
+pub fn sell_route_from_jupiter(json: &str, number: u64, leg: usize, legs: &Legs) -> Result<Route, String> {
+    sell_route_from_jupiter_with(json, number, leg, legs, false)
+}
+
+/// [`sell_route_from_jupiter`] with the choice [`route_from_jupiter_with`] explains.
+pub fn sell_route_from_jupiter_with(json: &str, number: u64, leg: usize, legs: &Legs, allow_unknown_pools: bool) -> Result<Route, String> {
+    read_route(json, number, leg, legs, Side::Sell, allow_unknown_pools)
+}
+
+/// Which way a leg is swapped: SOL into its token, or its token into SOL.
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Buy,
+    Sell,
+}
+
+fn read_route(json: &str, number: u64, leg: usize, legs: &Legs, side: Side, allow_unknown_pools: bool) -> Result<Route, String> {
     let v: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("not JSON: {e}"))?;
     if let Some(e) = v.get("error").and_then(|e| e.as_str()) {
         return Err(format!("Jupiter answered with an error: {e}"));
@@ -528,20 +614,41 @@ pub fn route_from_jupiter_with(json: &str, number: u64, leg: usize, legs: &Legs,
     }
     let (wsol_account, leg_account) = (ata(&c, &WSOL_MINT, &TOKEN), ata(&c, &legs.mints[leg], &legs.programs[leg]));
     let at = |i: usize, k: Pubkey, writable: bool| accounts[i].pubkey == k && accounts[i].is_writable == writable;
-    if !at(0, legs.programs[leg], false) {
-        return Err("the route's first account is not this leg's token program".into());
-    }
-    if accounts[1].pubkey != c {
-        return Err("the route does not spend on the card's authority".into());
-    }
-    if !at(2, wsol_account, true) {
-        return Err("the route does not pay from the card's wrapped SOL account".into());
-    }
-    if !at(3, leg_account, true) || !at(4, leg_account, true) {
-        return Err("the route does not pay into the card's account for this leg".into());
-    }
-    if !at(5, legs.mints[leg], false) {
-        return Err("the route's output mint is not this leg's token".into());
+    match side {
+        Side::Buy => {
+            if !at(0, legs.programs[leg], false) {
+                return Err("the route's first account is not this leg's token program".into());
+            }
+            if accounts[1].pubkey != c {
+                return Err("the route does not spend on the card's authority".into());
+            }
+            if !at(2, wsol_account, true) {
+                return Err("the route does not pay from the card's wrapped SOL account".into());
+            }
+            if !at(3, leg_account, true) || !at(4, leg_account, true) {
+                return Err("the route does not pay into the card's account for this leg".into());
+            }
+            if !at(5, legs.mints[leg], false) {
+                return Err("the route's output mint is not this leg's token".into());
+            }
+        }
+        Side::Sell => {
+            if !at(0, TOKEN, false) {
+                return Err("the route's first account is not the token program of wrapped SOL".into());
+            }
+            if accounts[1].pubkey != c {
+                return Err("the route does not spend on the card's authority".into());
+            }
+            if !at(2, leg_account, true) {
+                return Err("the route does not sell from the card's account for this leg".into());
+            }
+            if !at(3, wsol_account, true) || !at(4, wsol_account, true) {
+                return Err("the route does not pay into the card's wrapped SOL account".into());
+            }
+            if !at(5, WSOL_MINT, false) {
+                return Err("the route's output mint is not wrapped SOL".into());
+            }
+        }
     }
     if !at(6, JUPITER, false) {
         return Err("the route names a platform fee account; a card swap pays no platform fee".into());
@@ -594,7 +701,8 @@ pub fn route_from_jupiter_with(json: &str, number: u64, leg: usize, legs: &Legs,
     Ok(Route { accounts, data, lookup_tables, between, in_amount, quoted_out, slippage_bps })
 }
 
-/// One price answer for a swap: so many lamports in, so many raw units out.
+/// One price answer for a swap: so many raw units of one token in, so many of the other
+/// out (lamports where the token is wrapped SOL).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Quote {
     pub input_mint: Pubkey,
@@ -647,18 +755,28 @@ pub fn min_out_floor(route_out: u64, second_out: u64, max_slippage_bps: u64) -> 
 /// - the two quoted amounts are within `tolerance_bps` of each other,
 /// - `min_out` is no lower than [`min_out_floor`] and is not zero.
 pub fn check_quotes(route: &Route, second: &Quote, leg: usize, legs: &Legs, amount_in: u64, min_out: u64, limits: &QuoteLimits) -> Result<(), String> {
+    compare_quotes(route, second, (WSOL_MINT, legs.mints[leg]), "lamports", amount_in, min_out, limits)
+}
+
+/// [`check_quotes`] for a sale: `amount` raw tokens of leg `leg` for at least `min_sol`
+/// lamports.
+pub fn check_sell_quotes(route: &Route, second: &Quote, leg: usize, legs: &Legs, amount: u64, min_sol: u64, limits: &QuoteLimits) -> Result<(), String> {
+    compare_quotes(route, second, (legs.mints[leg], WSOL_MINT), "raw tokens", amount, min_sol, limits)
+}
+
+fn compare_quotes(route: &Route, second: &Quote, pair: (Pubkey, Pubkey), unit: &str, amount_in: u64, min_out: u64, limits: &QuoteLimits) -> Result<(), String> {
     if route.in_amount != amount_in {
-        return Err(format!("the route was built to spend {} lamports, not {amount_in}", route.in_amount));
+        return Err(format!("the route was built to spend {} {unit}, not {amount_in}", route.in_amount));
     }
-    if second.input_mint != WSOL_MINT || second.output_mint != legs.mints[leg] {
+    if (second.input_mint, second.output_mint) != pair {
         return Err("the second quote is for another pair of tokens".into());
     }
     if second.in_amount != amount_in {
-        return Err(format!("the second quote is for {} lamports, not {amount_in}", second.in_amount));
+        return Err(format!("the second quote is for {} {unit}, not {amount_in}", second.in_amount));
     }
     let (a, b) = (route.quoted_out as u128, second.out_amount as u128);
     if a == 0 || b == 0 {
-        return Err("a quote of zero tokens".into());
+        return Err("a quote of zero".into());
     }
     let (hi, lo) = (a.max(b), a.min(b));
     if (hi - lo) * 10_000 > hi * limits.tolerance_bps as u128 {
@@ -819,6 +937,115 @@ pub fn close_order_ix(signer: &Pubkey, holder: &Pubkey, number: u64) -> Instruct
         program_id: PROGRAM_ID,
         accounts: sharp_card::accounts::CloseOrder { signer: *signer, order: order(number, holder), holder: *holder }.to_account_metas(None),
         data: sharp_card::instruction::CloseOrder {}.data(),
+    }
+}
+
+/// The holder lets `buyer` sell `tokens[i]` raw tokens of each leg (0 for a leg that
+/// stays) for at least `min_sol[i]` lamports each. One signature for all the sales, and
+/// nothing moves until the buyer sells. `held[i]` is the balance the holder read for that
+/// leg: it must cover `tokens[i]`, and the card must hold at least that much when this
+/// runs (`NotHeld` otherwise). `expires_at` and `fee_per_leg` as in [`place_order_ix`],
+/// the fee for ordered legs only. Fails while the holder has another sell order on this
+/// card: put [`close_sell_order_ix`] in front.
+#[allow(clippy::too_many_arguments)]
+pub fn place_sell_order_ix(
+    holder: &Pubkey,
+    number: u64,
+    buyer: &Pubkey,
+    legs: &Legs,
+    tokens: [u64; LEGS],
+    min_sol: [u64; LEGS],
+    held: [u64; LEGS],
+    expires_at: i64,
+    fee_per_leg: u64,
+) -> Instruction {
+    let c = card(number);
+    let mut accounts = sharp_card::accounts::PlaceSellOrder {
+        holder: *holder,
+        card: c,
+        nft_token: nft_token(holder, number),
+        config: config(),
+        order: sell_order(number, holder),
+        system_program: SYSTEM,
+    }
+    .to_account_metas(None);
+    accounts.extend((0..LEGS).map(|i| AccountMeta::new_readonly(ata(&c, &legs.mints[i], &legs.programs[i]), false)));
+    Instruction {
+        program_id: PROGRAM_ID,
+        accounts,
+        data: sharp_card::instruction::PlaceSellOrder { buyer: *buyer, tokens, min_sol, held, expires_at, fee_per_leg }.data(),
+    }
+}
+
+/// The sell order's buyer sells leg `leg` of `holder`'s sell order on card `number`
+/// through `route` (from [`sell_route_from_jupiter`]). The amount and the minimum come
+/// from the order ([`SellOrderView::sale`]), and the SOL goes to the holder's wallet in
+/// the same instruction. A leg is sold once. `min_fee` as in [`fill_leg_ix`].
+pub fn sell_leg_ix(buyer: &Pubkey, holder: &Pubkey, number: u64, leg: usize, min_fee: u64, legs: &Legs, swap_program: &Pubkey, route: &Route) -> Instruction {
+    let c = card(number);
+    let mut accounts = sharp_card::accounts::SellLeg {
+        buyer: *buyer,
+        order: sell_order(number, holder),
+        holder: *holder,
+        card: c,
+        nft_token: nft_token(holder, number),
+        config: config(),
+        wsol_mint: WSOL_MINT,
+        card_wsol: ata(&c, &WSOL_MINT, &TOKEN),
+        leg_account: ata(&c, &legs.mints[leg], &legs.programs[leg]),
+        token_program: TOKEN,
+        associated_token_program: ATA_PROGRAM,
+        system_program: SYSTEM,
+        swap_program: *swap_program,
+    }
+    .to_account_metas(None);
+    accounts.extend(route.accounts.iter().cloned());
+    Instruction {
+        program_id: PROGRAM_ID,
+        accounts,
+        data: sharp_card::instruction::SellLeg { leg: leg as u8, min_fee, swap_data: route.data.clone() }.data(),
+    }
+}
+
+/// The instructions of one leg's sale: an account for each in-between token of the route
+/// (the buyer pays), the sale, then [`tidy_sell_ix`] for each. The leg's own account is
+/// there already, or there would be nothing to sell, and `sell_leg` makes and closes the
+/// wrapped SOL account itself.
+pub fn sell_leg_ixs(buyer: &Pubkey, holder: &Pubkey, number: u64, leg: usize, min_fee: u64, legs: &Legs, swap_program: &Pubkey, route: &Route) -> Vec<Instruction> {
+    let c = card(number);
+    let mut ixs: Vec<Instruction> = route.between.iter().map(|(mint, program)| create_ata_ix(buyer, &c, mint, program)).collect();
+    ixs.push(sell_leg_ix(buyer, holder, number, leg, min_fee, legs, swap_program, route));
+    ixs.extend(route.between.iter().map(|(mint, program)| tidy_sell_ix(buyer, holder, number, mint, program)));
+    ixs
+}
+
+/// [`tidy_ix`] for the buyer of a sell order.
+pub fn tidy_sell_ix(buyer: &Pubkey, holder: &Pubkey, number: u64, mint: &Pubkey, token_program: &Pubkey) -> Instruction {
+    let c = card(number);
+    Instruction {
+        program_id: PROGRAM_ID,
+        accounts: sharp_card::accounts::TidySell {
+            buyer: *buyer,
+            order: sell_order(number, holder),
+            card: c,
+            nft_token: nft_token(holder, number),
+            config: config(),
+            stray: ata(&c, mint, token_program),
+            stray_program: *token_program,
+        }
+        .to_account_metas(None),
+        data: sharp_card::instruction::TidySell {}.data(),
+    }
+}
+
+/// Closes `holder`'s sell order; everything in it goes to `holder`. The holder can sign
+/// this at any time (that cancels it), anyone else once every ordered leg is sold or the
+/// order has expired.
+pub fn close_sell_order_ix(signer: &Pubkey, holder: &Pubkey, number: u64) -> Instruction {
+    Instruction {
+        program_id: PROGRAM_ID,
+        accounts: sharp_card::accounts::CloseSellOrder { signer: *signer, order: sell_order(number, holder), holder: *holder }.to_account_metas(None),
+        data: sharp_card::instruction::CloseSellOrder {}.data(),
     }
 }
 
@@ -1877,6 +2104,147 @@ mod tests {
     }
 
     #[test]
+    fn a_sell_order_decodes_and_sizes_its_sales_like_the_program() {
+        use anchor_lang::AccountSerialize;
+        let (h, b) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let o = sharp_card::SellOrder {
+            card: card(12),
+            holder: h,
+            buyer: b,
+            tokens: [100, 0, 3, 4, 5, 6],
+            min_sol: [7, 8, 9, 10, 11, 12],
+            expires_at: -13,
+            fee_per_leg: 14,
+            bump: 255,
+        };
+        let mut d = vec![];
+        o.try_serialize(&mut d).unwrap();
+        assert_eq!(d.len(), 217);
+        let v = decode_sell_order(&d).unwrap();
+        assert_eq!((v.card, v.holder, v.buyer), (card(12), h, b));
+        assert_eq!((v.tokens, v.min_sol, v.expires_at, v.fee_per_leg), (o.tokens, o.min_sol, -13, 14));
+        // A card and a buy order are the same length.
+        assert!(decode_card(&d).is_err() && decode_order(&d).is_err());
+        assert!(decode_sell_order(&d[..216]).is_err());
+        let mut buy = d.clone();
+        buy[..8].copy_from_slice(<sharp_card::Order as anchor_lang::Discriminator>::DISCRIMINATOR);
+        assert!(decode_order(&buy).is_ok() && decode_sell_order(&buy).is_err());
+        // All of it, less held than ordered (rounded up), more held, none held, not ordered.
+        assert_eq!(v.sale(0, 100), Some((100, 7)));
+        assert_eq!(v.sale(0, 50), Some((50, 4)));
+        assert_eq!(v.sale(0, 500), Some((100, 7)));
+        assert_eq!(v.sale(0, 0), None);
+        assert_eq!(v.sale(1, 100), None);
+        assert_ne!(sell_order(12, &h), sell_order(12, &b));
+        assert_ne!(sell_order(12, &h), sell_order(13, &h));
+        assert_ne!(sell_order(12, &h), order(12, &h));
+    }
+
+    #[test]
+    fn sell_instructions_name_the_accounts_interface_md_lists() {
+        use anchor_lang::Discriminator;
+        let l = legs();
+        let (h, b, c) = (Pubkey::new_unique(), Pubkey::new_unique(), card(7));
+        let list = |ix: &Instruction| ix.accounts.iter().map(|m| (m.pubkey, m.is_signer, m.is_writable)).collect::<Vec<_>>();
+        let (nft, o) = (nft_token(&h, 7), sell_order(7, &h));
+        let leg = |i: usize| ata(&c, &l.mints[i], &l.programs[i]);
+
+        let ix = place_sell_order_ix(&h, 7, &b, &l, [1, 2, 3, 4, 5, 6], [7; 6], [8; 6], 9, 10);
+        let mut want = vec![(h, true, true), (c, false, false), (nft, false, false), (config(), false, false), (o, false, true), (SYSTEM, false, false)];
+        want.extend((0..LEGS).map(|i| (leg(i), false, false)));
+        assert_eq!(list(&ix), want);
+        let mut data = sharp_card::instruction::PlaceSellOrder::DISCRIMINATOR.to_vec();
+        data.extend(b.to_bytes());
+        for n in [1, 2, 3, 4, 5, 6, 7, 7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 9, 10u64] {
+            data.extend(n.to_le_bytes());
+        }
+        assert_eq!((ix.data.len(), &ix.data), (200, &data));
+
+        let usdc: Pubkey = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v".parse().unwrap();
+        let r = Route { accounts: vec![AccountMeta::new(c, false)], data: vec![5, 6], lookup_tables: vec![], between: vec![(usdc, TOKEN)], in_amount: 1, quoted_out: 1, slippage_bps: 0 };
+        let ixs = sell_leg_ixs(&b, &h, 7, 2, 11, &l, &JUPITER, &r);
+        assert_eq!(ixs.len(), 3);
+        assert_eq!(ixs[0], create_ata_ix(&b, &c, &usdc, &TOKEN));
+        assert_eq!(
+            list(&ixs[1]),
+            vec![
+                (b, true, true),
+                (o, false, true),
+                (h, false, true),
+                (c, false, true),
+                (nft, false, false),
+                (config(), false, false),
+                (WSOL_MINT, false, false),
+                (ata(&c, &WSOL_MINT, &TOKEN), false, true),
+                (leg(2), false, true),
+                (TOKEN, false, false),
+                (ATA_PROGRAM, false, false),
+                (SYSTEM, false, false),
+                (JUPITER, false, false),
+                (c, false, true),
+            ]
+        );
+        assert_eq!(ixs[1].data, [sharp_card::instruction::SellLeg::DISCRIMINATOR, &[2], &11u64.to_le_bytes(), &2u32.to_le_bytes(), &[5, 6]].concat());
+        assert_eq!(
+            list(&ixs[2]),
+            vec![(b, true, true), (o, false, false), (c, false, false), (nft, false, false), (config(), false, false), (ata(&c, &usdc, &TOKEN), false, true), (TOKEN, false, false)]
+        );
+        assert_eq!(ixs[2].data, sharp_card::instruction::TidySell::DISCRIMINATOR);
+
+        let ix = close_sell_order_ix(&b, &h, 7);
+        assert_eq!(list(&ix), vec![(b, true, false), (o, false, true), (h, false, true)]);
+        assert_eq!(ix.data, sharp_card::instruction::CloseSellOrder::DISCRIMINATOR);
+    }
+
+    fn sell_fixture(leg: usize) -> String {
+        let name = if leg == SHARP_LEG { "sell_sharp".to_string() } else { format!("sell{leg}") };
+        std::fs::read_to_string(format!("{}/tests/fixtures/{name}.json", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+
+    /// Six answers Jupiter's live API gave for sales by card 1, one per leg (the real
+    /// SHARP among them), saved as they came. Each passes, and is refused once one of the
+    /// fixed accounts is another, or it is read as a purchase, or for another card or leg.
+    #[test]
+    fn saved_live_sale_answers_pass_every_check() {
+        let mut l = legs();
+        l.mints[SHARP_LEG] = "96GQHCU6vBhgqzpv3ceYH1rdGMQFmJg6KwdSBimKgTWb".parse().unwrap();
+        let (h, b) = (Pubkey::new_unique(), Pubkey::new_unique());
+        for leg in 0..LEGS {
+            let json = sell_fixture(leg);
+            let r = sell_route_from_jupiter(&json, 1, leg, &l).unwrap_or_else(|e| panic!("leg {leg}: {e}"));
+            let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let (q, second) = (quote_from_json(&v["quote"]).unwrap(), quote_from_json(&v["second_quote"]).unwrap());
+            assert_eq!((r.in_amount, r.quoted_out, r.slippage_bps), (q.in_amount, q.out_amount, 100));
+            let ask = jupiter_ask_sell(1, leg, &l);
+            assert_eq!((q.input_mint, q.output_mint), (ask.input_mint, ask.output_mint));
+            assert_eq!((r.accounts[1].pubkey, r.accounts[3].pubkey), (ask.user_public_key, ask.destination_token_account));
+            let lim = QuoteLimits::default();
+            let floor = min_out_floor(q.out_amount, second.out_amount, lim.max_slippage_bps);
+            check_sell_quotes(&r, &second, leg, &l, q.in_amount, floor, &lim).unwrap();
+            assert!(check_sell_quotes(&r, &second, leg, &l, q.in_amount, floor - 1, &lim).unwrap_err().contains("below"));
+            assert!(check_sell_quotes(&r, &second, leg, &l, q.in_amount + 1, floor, &lim).unwrap_err().contains("raw tokens"));
+            // The quote of a purchase does not stand in for one of a sale, or the reverse.
+            assert!(check_quotes(&r, &second, leg, &l, q.in_amount, floor, &lim).unwrap_err().contains("another pair"));
+            assert!(sell_route_from_jupiter(&json, 1, (leg + 1) % LEGS, &l).is_err());
+            assert!(sell_route_from_jupiter(&json, 2, leg, &l).is_err());
+            assert!(route_from_jupiter(&json, 1, leg, &l).is_err());
+            for (i, why) in [(0, "token program"), (1, "signer"), (2, "sell from"), (3, "pay into"), (4, "pay into"), (5, "output mint"), (6, "platform fee"), (7, "event"), (8, "event")] {
+                let mut w = v.clone();
+                w["swapInstruction"]["accounts"][i]["pubkey"] = h.to_string().into();
+                let e = sell_route_from_jupiter(&w.to_string(), 1, leg, &l).unwrap_err();
+                assert!(e.contains(why), "leg {leg}, account {i}: {e}");
+            }
+            let table = (Pubkey::new_unique(), r.accounts[9..].iter().map(|m| m.pubkey).collect::<Vec<_>>());
+            let mut all = budget_ixs(1_000_000, 1_000);
+            all.extend(sell_leg_ixs(&b, &h, 1, leg, 1, &l, &JUPITER, &r));
+            let tx = unsigned_tx(&b, &all, [1; 32], &[table]).unwrap();
+            println!("live sale answer, leg {leg}: route of {} accounts, {} in-between tokens, transaction names {} accounts, {} bytes", r.accounts.len(), r.between.len(), tx.accounts, tx.bytes.len());
+        }
+        // A purchase answer is not read as a sale.
+        assert!(sell_route_from_jupiter(&fixture(0), 1, 0, &l).is_err());
+    }
+
+    #[test]
     fn decoders_match_the_program_layout() {
         use anchor_lang::AccountSerialize;
         let l = legs();
@@ -1936,6 +2304,14 @@ mod tests {
         assert_eq!(top_up_ix(&h, 1, 5).accounts.len(), 5);
         assert_eq!(top_up_ix(&h, 1, 5).accounts[3].pubkey, config());
         assert_eq!(close_card_ix(&h, 1, &l, true).data.len(), 9);
+        println!("place_sell_order {}", hex(sharp_card::instruction::PlaceSellOrder::DISCRIMINATOR));
+        println!("sell_leg {}", hex(sharp_card::instruction::SellLeg::DISCRIMINATOR));
+        println!("tidy_sell {}", hex(sharp_card::instruction::TidySell::DISCRIMINATOR));
+        println!("close_sell_order {}", hex(sharp_card::instruction::CloseSellOrder::DISCRIMINATOR));
+        println!("SellOrder {}", hex(sharp_card::SellOrder::DISCRIMINATOR));
+        println!("SellOrderPlaced {}", hex(sharp_card::SellOrderPlaced::DISCRIMINATOR));
+        println!("LegSold {}", hex(sharp_card::LegSold::DISCRIMINATOR));
+        assert_eq!((sharp_card::CardError::NotHeld as u32, sharp_card::CardError::WrongSale as u32), (32, 33));
         println!("deposit_sharp {}", hex(sharp_card::instruction::DepositSharp::DISCRIMINATOR));
         let d = deposit_sharp_ix(&h, 1, &l, 7);
         assert_eq!((d.accounts.len(), d.data.len()), (8, 8 + 8));
@@ -2004,6 +2380,12 @@ mod tests {
         ixs.extend(withdraw_all_and_close_ixs(&h, 1, &l, true, &[]));
         let (_, with) = size("create six accounts + withdraw 100% + close", ixs, &[]);
         assert!(with <= MAX_TX_BYTES);
+        let sell = place_sell_order_ix(&h, 1, &buyer, &l, [1; 6], [1; 6], [1; 6], 1, 1);
+        let (plain, _) = size("place_sell_order", vec![sell.clone()], &[]);
+        assert!(plain <= MAX_TX_BYTES);
+        let (plain, _) = size("close_sell_order + place_sell_order", vec![close_sell_order_ix(&h, &h, 1), sell], &[]);
+        assert!(plain <= MAX_TX_BYTES);
+        size("close_sell_order", vec![close_sell_order_ix(&h, &h, 1)], &[]);
         // A swap whose route names 20 or 40 pool accounts, all of them in the route's
         // own lookup table (as Jupiter's answers arrange it), and with none in a table.
         for n in [20usize, 40] {

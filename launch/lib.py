@@ -129,13 +129,15 @@ def mints(addrs, symbols):
 
 # The card program's instructions that count for `test_card`, and where the card stands
 # in each one's account list.
-CARD_AT = {"create_card": 2, "place_order": 1, "fill_leg": 2, "swap_leg": 1, "withdraw": 1, "close_card": 1}
+CARD_AT = {"create_card": 2, "place_order": 1, "fill_leg": 2, "swap_leg": 1, "withdraw": 1, "close_card": 1,
+           "place_sell_order": 1, "sell_leg": 3}
 
 
 def test_card(program, card):
     """Reads every transaction that names the card and checks that, on the program as it
     is now (after its last upgrade), the card was made, had an order placed, had all six
-    tokens bought through orders, then paid everything out and was closed. One
+    tokens bought through orders, sold at least one token through a sell order, then paid
+    everything out and was closed. One
     transaction may hold several of these."""
     kinds = {hashlib.sha256(b"global:" + n.encode()).digest()[:8]: n for n in CARD_AT}
     since = program_data(program)[1]
@@ -167,6 +169,8 @@ def test_card(program, card):
             elif kind == "swap_leg":
                 by_hand.add(data[8])
                 note = f" leg {data[8]} (bought by the holder, does not count)"
+            elif kind == "sell_leg":
+                note = f" leg {data[8]}"
             elif kind == "withdraw" and (data[8:11] != (10_000).to_bytes(2, "little") + b"\0" or legs != set(range(6))):
                 continue  # a part, or with a token skipped, or before everything was bought
             done[kind] = s["signature"]
@@ -183,10 +187,10 @@ def test_card(program, card):
     if legs != set(range(6)):
         hand = f". Legs {sorted(by_hand)} were bought by the holder, which does not test the order" if by_hand else ""
         sys.exit(f"the chain shows {len(legs)} of the 6 tokens bought through the order (legs {sorted(legs)}){hand}")
-    for kind, what in (("withdraw", "no withdrawal of everything after the six purchases"), ("close_card", "not closed")):
+    for kind, what in (("place_sell_order", "no one-signature sale"), ("sell_leg", "no token sold through a sale order"), ("withdraw", "no withdrawal of everything after the six purchases"), ("close_card", "not closed")):
         if kind not in done:
             sys.exit(f"the chain shows {what} for this card")
-    print("the chain shows, on the program as it is now: a pay-in, an order, all six tokens bought through it, a withdrawal of everything and the close")
+    print("the chain shows, on the program as it is now: a pay-in, an order, all six tokens bought through it, a one-signature sale, a withdrawal of everything and the close")
 
 
 def main():

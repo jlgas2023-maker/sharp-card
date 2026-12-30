@@ -19,7 +19,7 @@ use {
         types::{FailedTransactionMetadata, TransactionMetadata},
         LiteSVM,
     },
-    sharp_card::{split, Card, CardError, Config, Order, LEGS, MAX_ORDER_SECS, METAPLEX_ID, MIN_PAY_IN, WSOL_MINT},
+    sharp_card::{split, Card, CardError, Config, Order, SellOrder, LEGS, MAX_ORDER_SECS, METAPLEX_ID, MIN_PAY_IN, WSOL_MINT},
     solana_keypair::Keypair,
     solana_message::{Message, VersionedMessage},
     solana_signer::Signer,
@@ -810,6 +810,20 @@ impl Route {
         self.data.extend_from_slice(&amount.to_le_bytes());
         self.data.push(t);
         self
+    }
+    fn system_give(&mut self, amount: u64, to: Pubkey) -> &mut Self {
+        let t = self.i(to, true);
+        self.i(SYSTEM, false);
+        self.metas[1].is_writable = true;
+        self.data.push(8);
+        self.data.extend_from_slice(&amount.to_le_bytes());
+        self.data.push(t);
+        self
+    }
+    /// Closes the card's (empty) account `acct` to `dest` and makes it again at the same
+    /// address, the pool paying `rent` for it: whatever it held above that is gone.
+    fn close_and_remake(&mut self, acct: Pubkey, dest: Pubkey, card: Pubkey, mint: Pubkey, program: Pubkey, rent: u64) -> &mut Self {
+        self.close(acct, dest).system_give(rent, acct).reenter(&create_associated_token_account(&card, &card, &mint, &program))
     }
 }
 
@@ -3854,4 +3868,1027 @@ fn the_last_fill_and_its_tidy_share_a_transaction() {
     ok(send(&mut e.svm, &ixs, &[&b]));
     assert!(!exists(&e.svm, &acc) && !exists(&e.svm, &order_pda(n, &hk)));
     assert_eq!(e.card(n).pending, [0; LEGS]);
+}
+
+// ---------------------------------------------------------------------------
+// Sell orders: the holder signs once, the named buyer sells leg by leg and the SOL
+// goes straight to the holder.
+
+fn sell_pda(n: u64, holder: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(&[b"sell", card_pda(n).as_ref(), holder.as_ref()], &sharp_card::id()).0
+}
+/// What the honest pool pays for `tokens` of leg `i`.
+fn worth(i: usize, tokens: u64) -> u64 {
+    tokens / (i as u64 + 1) * 1_000
+}
+/// The least each sale must bring, a little under the honest rate.
+fn floors(tokens: [u64; LEGS]) -> [u64; LEGS] {
+    std::array::from_fn(|i| worth(i, tokens[i]) * 98 / 100)
+}
+
+impl Env {
+    fn sell_order(&self, n: u64, holder: &Pubkey) -> SellOrder {
+        SellOrder::try_deserialize(&mut &self.svm.get_account(&sell_pda(n, holder)).unwrap().data[..]).unwrap()
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn place_sell_ix(&self, holder: &Pubkey, n: u64, buyer: &Pubkey, tokens: [u64; LEGS], min_sol: [u64; LEGS], held: [u64; LEGS], expires_at: i64, fee_per_leg: u64) -> Instruction {
+        let mut metas = sharp_card::accounts::PlaceSellOrder {
+            holder: *holder,
+            card: card_pda(n),
+            nft_token: ata(holder, &nft_mint(n), &TOK),
+            config: config_pda(),
+            order: sell_pda(n, holder),
+            system_program: SYSTEM,
+        }
+        .to_account_metas(None);
+        metas.extend((0..LEGS).map(|i| AccountMeta::new_readonly(self.leg(n, i), false)));
+        let data = sharp_card::instruction::PlaceSellOrder { buyer: *buyer, tokens, min_sol, held, expires_at, fee_per_leg }.data();
+        Instruction::new_with_bytes(sharp_card::id(), &data, metas)
+    }
+    fn sell_ix(&self, buyer: &Pubkey, holder: &Pubkey, n: u64, leg: usize, route: &Route) -> Instruction {
+        self.sell_ix_with(buyer, &sell_pda(n, holder), holder, &ata(holder, &nft_mint(n), &TOK), n, leg, route)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn sell_ix_with(&self, buyer: &Pubkey, order: &Pubkey, holder: &Pubkey, nft_token: &Pubkey, n: u64, leg: usize, route: &Route) -> Instruction {
+        let mut metas = sharp_card::accounts::SellLeg {
+            buyer: *buyer,
+            order: *order,
+            holder: *holder,
+            card: card_pda(n),
+            nft_token: *nft_token,
+            config: config_pda(),
+            wsol_mint: WSOL_MINT,
+            card_wsol: self.card_wsol(n),
+            leg_account: self.leg(n, leg.min(LEGS - 1)),
+            token_program: TOK,
+            associated_token_program: ATA_PROGRAM,
+            system_program: SYSTEM,
+            swap_program: card_test_prog::id(),
+        }
+        .to_account_metas(None);
+        metas.extend(route.metas.iter().cloned());
+        let data = sharp_card::instruction::SellLeg { leg: leg as u8, min_fee: 0, swap_data: route.data.clone() }.data();
+        Instruction::new_with_bytes(sharp_card::id(), &data, metas)
+    }
+    fn tidy_sell_ix(&self, buyer: &Pubkey, holder: &Pubkey, n: u64, stray: &Pubkey, program: &Pubkey) -> Instruction {
+        let metas = sharp_card::accounts::TidySell {
+            buyer: *buyer,
+            order: sell_pda(n, holder),
+            card: card_pda(n),
+            nft_token: ata(holder, &nft_mint(n), &TOK),
+            config: config_pda(),
+            stray: *stray,
+            stray_program: *program,
+        }
+        .to_account_metas(None);
+        Instruction::new_with_bytes(sharp_card::id(), &sharp_card::instruction::TidySell {}.data(), metas)
+    }
+    fn close_sell_ix(&self, signer: &Pubkey, holder: &Pubkey, n: u64) -> Instruction {
+        self.close_sell_ix_to(signer, holder, &sell_pda(n, holder))
+    }
+    fn close_sell_ix_to(&self, signer: &Pubkey, holder: &Pubkey, order: &Pubkey) -> Instruction {
+        let metas = sharp_card::accounts::CloseSellOrder { signer: *signer, order: *order, holder: *holder }.to_account_metas(None);
+        Instruction::new_with_bytes(sharp_card::id(), &sharp_card::instruction::CloseSellOrder {}.data(), metas)
+    }
+    /// A route that takes `tokens` of leg `i` from the card and pays `sol` into the
+    /// card's wrapped SOL account.
+    fn honest_sell(&self, n: u64, i: usize, tokens: u64, sol: u64) -> Route {
+        let mut r = self.route(n);
+        let hook = self.hook_accounts(i);
+        r.take(tokens, self.mints[i], self.leg(n, i), self.pool_leg(i), &hook);
+        r.give(sol, WSOL_MINT, ata(&self.pool, &WSOL_MINT, &TOK), self.card_wsol(n), &[]);
+        r
+    }
+    fn sell(&mut self, buyer: &Keypair, h: &Pubkey, n: u64, i: usize, tokens: u64, sol: u64) -> TxResult {
+        let r = self.honest_sell(n, i, tokens, sol);
+        let ix = self.sell_ix(&buyer.pubkey(), h, n, i, &r);
+        send(&mut self.svm, &[ix], &[buyer])
+    }
+    fn sell_all(&mut self, buyer: &Keypair, h: &Pubkey, n: u64) {
+        for i in 0..LEGS {
+            let t = self.sell_order(n, h).tokens[i];
+            if t > 0 {
+                ok(self.sell(buyer, h, n, i, t, worth(i, t)));
+            }
+        }
+    }
+    /// A full card of `lamports`.
+    fn full(&mut self, h: &Keypair, lamports: u64) -> u64 {
+        let n = self.create(h, lamports);
+        self.swap_all(h, n);
+        n
+    }
+    /// A sell order for `tokens`, signed by the holder.
+    fn order_sale(&mut self, h: &Keypair, b: &Pubkey, n: u64, tokens: [u64; LEGS]) {
+        let held = self.held(n);
+        let ix = self.place_sell_ix(&h.pubkey(), n, b, tokens, floors(tokens), held, self.now() + 900, FEE);
+        ok(send(&mut self.svm, &[ix], &[h]));
+    }
+}
+
+#[test]
+fn one_signature_sells_the_whole_card() {
+    let mut e = env();
+    let (h, b) = (e.user(), e.user());
+    let n = e.full(&h, 10 * SOL);
+    let (hk, bk, held) = (h.pubkey(), b.pubkey(), e.held(n));
+    e.order_sale(&h, &bk, n, held);
+    let key = sell_pda(n, &hk);
+    let rent = e.svm.minimum_balance_for_rent_exemption(e.svm.get_account(&key).unwrap().data.len());
+    assert_eq!(lamports(&e.svm, &key), rent + 6 * FEE);
+    let o = e.sell_order(n, &hk);
+    assert_eq!((o.card, o.holder, o.buyer, o.fee_per_leg), (card_pda(n), hk, bk, FEE));
+    assert_eq!((o.tokens, o.min_sol), (held, floors(held)));
+
+    let card_sol = lamports(&e.svm, &card_pda(n));
+    for i in 0..LEGS {
+        let (hb, bb) = (lamports(&e.svm, &hk), lamports(&e.svm, &bk));
+        let m = ok(e.sell(&b, &hk, n, i, held[i], worth(i, held[i])));
+        println!("sell_leg {i}: {} CU", m.compute_units_consumed);
+        assert_eq!(lamports(&e.svm, &hk), hb + worth(i, held[i]), "leg {i}: the holder gets every lamport");
+        assert_eq!(lamports(&e.svm, &bk), bb + FEE - 5_000, "leg {i}: the buyer gets its fee and nothing else");
+        assert_eq!(lamports(&e.svm, &card_pda(n)), card_sol);
+        assert!(!exists(&e.svm, &e.card_wsol(n)));
+        assert_eq!((e.held(n)[i], e.card(n).amounts[i], e.sell_order(n, &hk).tokens[i]), (0, 0, 0));
+    }
+    assert_eq!(lamports(&e.svm, &key), rent);
+    let before = lamports(&e.svm, &hk);
+    let ix = e.close_sell_ix(&bk, &hk, n);
+    ok(send(&mut e.svm, &[ix], &[&b]));
+    assert_eq!(lamports(&e.svm, &hk), before + rent);
+    let ix = e.close_ix(&hk, n);
+    ok(send(&mut e.svm, &[ix], &[&h]));
+    assert!(!exists(&e.svm, &card_pda(n)));
+}
+
+#[test]
+fn part_of_a_card_can_be_sold_and_then_more() {
+    let mut e = env();
+    let (h, b) = (e.user(), e.user());
+    let n = e.full(&h, 10 * SOL);
+    let (hk, bk, held) = (h.pubkey(), b.pubkey(), e.held(n));
+    // Half of three legs.
+    let mut tokens = [0; LEGS];
+    for i in [0, 2, 5] {
+        tokens[i] = held[i] / 2;
+    }
+    let before = lamports(&e.svm, &hk);
+    e.order_sale(&h, &bk, n, tokens);
+    let rent = e.svm.minimum_balance_for_rent_exemption(e.svm.get_account(&sell_pda(n, &hk)).unwrap().data.len());
+    assert_eq!(lamports(&e.svm, &hk), before - rent - 3 * FEE - 5_000);
+    e.sell_all(&b, &hk, n);
+    let left: [u64; LEGS] = std::array::from_fn(|i| held[i] - tokens[i]);
+    assert_eq!(e.held(n), left);
+    // A leg that was not ordered cannot be sold.
+    refused(e.sell(&b, &hk, n, 1, 1_000, worth(1, 1_000)));
+    // Close the first, place the second, in one signature.
+    let ixs = [
+        e.close_sell_ix(&hk, &hk, n),
+        e.place_sell_ix(&hk, n, &bk, left, floors(left), left, e.now() + 900, FEE),
+    ];
+    ok(send(&mut e.svm, &ixs, &[&h]));
+    e.sell_all(&b, &hk, n);
+    assert_eq!(e.held(n), [0; LEGS]);
+}
+
+#[test]
+fn attack_place_sell_order_limits() {
+    let mut e = env();
+    let (h, b, x) = (e.user(), e.user(), e.user());
+    let n = e.full(&h, SOL);
+    let other = e.full(&x, 3 * SOL);
+    let (hk, bk, xk, held, now) = (h.pubkey(), b.pubkey(), x.pubkey(), e.held(n), e.now());
+    let good = floors(held);
+    let one = |i: usize, v: u64, base: [u64; LEGS]| {
+        let mut a = base;
+        a[i] = v;
+        a
+    };
+    for (tokens, min, had, expires, fee, want) in [
+        (held, good, held, now, FEE, CardError::BadExpiry),
+        (held, good, held, i64::MIN, FEE, CardError::BadExpiry),
+        (held, good, held, now + MAX_ORDER_SECS + 1, FEE, CardError::BadExpiry),
+        (held, good, held, i64::MAX, FEE, CardError::BadExpiry),
+        (held, one(3, 0, good), held, now + 60, FEE, CardError::ZeroAmount),
+        ([0; LEGS], good, held, now + 60, FEE, CardError::ZeroAmount),
+        // More than was read, or more read than is there.
+        (one(1, held[1] + 1, held), good, held, now + 60, FEE, CardError::NotHeld),
+        (held, good, one(1, held[1] + 1, held), now + 60, FEE, CardError::NotHeld),
+        (one(0, u64::MAX, held), good, one(0, u64::MAX, held), now + 60, FEE, CardError::NotHeld),
+        (held, good, held, now + 60, u64::MAX, CardError::Overflow),
+    ] {
+        let ix = e.place_sell_ix(&hk, n, &bk, tokens, min, had, expires, fee);
+        expect_custom(send(&mut e.svm, &[ix], &[&h]), code(want));
+    }
+    // A stranger, with their own card's NFT or naming the holder's.
+    let ix = e.place_sell_ix(&xk, n, &xk, held, good, held, now + 60, FEE);
+    refused(send(&mut e.svm, &[ix.clone()], &[&x]));
+    for nft in [ata(&xk, &nft_mint(other), &TOK), ata(&hk, &nft_mint(n), &TOK)] {
+        let mut ix = ix.clone();
+        ix.accounts[2].pubkey = nft;
+        expect_custom(send(&mut e.svm, &[ix], &[&x]), code(CardError::NotHolder));
+    }
+    // Another card's leg accounts, or too few of them.
+    let good_ix = e.place_sell_ix(&hk, n, &bk, held, good, held, now + 60, FEE);
+    let first = good_ix.accounts.len() - LEGS;
+    let mut ix = good_ix.clone();
+    ix.accounts[first].pubkey = e.leg(other, 0);
+    refused(send(&mut e.svm, &[ix], &[&h]));
+    let mut ix = good_ix.clone();
+    ix.accounts.pop();
+    refused(send(&mut e.svm, &[ix], &[&h]));
+    assert!(!exists(&e.svm, &sell_pda(n, &hk)));
+    // One at a time.
+    ok(send(&mut e.svm, &[good_ix.clone()], &[&h]));
+    e.svm.expire_blockhash();
+    refused(send(&mut e.svm, &[good_ix], &[&h]));
+}
+
+#[test]
+fn attack_an_order_signed_twice_sells_one_share() {
+    let mut e = env();
+    let (h, b) = (e.user(), e.user());
+    let n = e.full(&h, 10 * SOL);
+    let (hk, bk, held) = (h.pubkey(), b.pubkey(), e.held(n));
+    let half: [u64; LEGS] = std::array::from_fn(|i| held[i] / 2);
+    let ix = e.place_sell_ix(&hk, n, &bk, half, floors(half), held, e.now() + 900, FEE);
+    ok(send(&mut e.svm, &[ix.clone()], &[&h]));
+    e.sell_all(&b, &hk, n);
+    let close = e.close_sell_ix(&bk, &hk, n);
+    ok(send(&mut e.svm, &[close], &[&b]));
+    // The same thing again, as a wallet might send it.
+    e.svm.expire_blockhash();
+    expect_custom(send(&mut e.svm, &[ix], &[&h]), code(CardError::NotHeld));
+    // Someone sending the card a few tokens does not block an order.
+    e.gift(n, 0, 5);
+    let left: [u64; LEGS] = std::array::from_fn(|i| held[i] - half[i]);
+    let ix = e.place_sell_ix(&hk, n, &bk, left, floors(left), left, e.now() + 900, FEE);
+    ok(send(&mut e.svm, &[ix], &[&h]));
+    e.sell_all(&b, &hk, n);
+    assert_eq!(e.held(n), [5, 0, 0, 0, 0, 0]);
+}
+
+#[test]
+fn attack_sell_only_the_named_buyer_and_the_right_accounts() {
+    let mut e = env();
+    let (h, b, x) = (e.user(), e.user(), e.user());
+    let n = e.full(&h, SOL);
+    let other = e.full(&x, SOL);
+    let (hk, bk, xk, held) = (h.pubkey(), b.pubkey(), x.pubkey(), e.held(n));
+    e.order_sale(&h, &bk, n, held);
+    let xheld = e.held(other);
+    e.order_sale(&x, &xk, other, xheld);
+    let r = e.honest_sell(n, 0, held[0], worth(0, held[0]));
+    // Not the buyer: a stranger, the holder.
+    for who in [&x, &h] {
+        let ix = e.sell_ix(&who.pubkey(), &hk, n, 0, &r);
+        expect_custom(send(&mut e.svm, &[ix], &[who]), code(CardError::NotBuyer));
+    }
+    // The SOL can only go to the holder.
+    for to in [bk, xk, card_pda(other), sell_pda(n, &hk)] {
+        let ix = e.sell_ix_with(&bk, &sell_pda(n, &hk), &to, &ata(&hk, &nft_mint(n), &TOK), n, 0, &r);
+        refused(send(&mut e.svm, &[ix], &[&b]));
+    }
+    // An order for another card, a buy order's address, another card's NFT.
+    let ix = e.sell_ix_with(&xk, &sell_pda(other, &xk), &xk, &ata(&xk, &nft_mint(other), &TOK), n, 0, &r);
+    refused(send(&mut e.svm, &[ix], &[&x]));
+    let ix = e.sell_ix_with(&bk, &order_pda(n, &hk), &hk, &ata(&hk, &nft_mint(n), &TOK), n, 0, &r);
+    refused(send(&mut e.svm, &[ix], &[&b]));
+    let ix = e.sell_ix_with(&bk, &sell_pda(n, &hk), &hk, &ata(&xk, &nft_mint(other), &TOK), n, 0, &r);
+    expect_custom(send(&mut e.svm, &[ix], &[&b]), code(CardError::NotHolder));
+    // A leg that does not exist, or one leg's order with another leg's account.
+    let ix = e.sell_ix(&bk, &hk, n, 6, &r);
+    expect_custom(send(&mut e.svm, &[ix], &[&b]), code(CardError::BadLeg));
+    let good = e.sell_ix(&bk, &hk, n, 0, &r);
+    let at = |ix: &Instruction, k: Pubkey| ix.accounts.iter().position(|m| m.pubkey == k).unwrap();
+    for (from, to) in [
+        (e.leg(n, 0), e.leg(n, 1)),
+        (e.leg(n, 0), e.leg(other, 0)),
+        (e.card_wsol(n), ata(&bk, &WSOL_MINT, &TOK)),
+        (card_test_prog::id(), TOK),
+    ] {
+        let mut ix = good.clone();
+        let p = at(&ix, from);
+        ix.accounts[p].pubkey = to;
+        refused(send(&mut e.svm, &[ix], &[&b]));
+    }
+    // A sell order is not a buy order: the buyer cannot fill or tidy with it.
+    let fr = e.honest(n, 0, 1, 1);
+    let ix = e.fill_ix_with(&bk, &sell_pda(n, &hk), &ata(&hk, &nft_mint(n), &TOK), n, 0, &fr);
+    refused(send(&mut e.svm, &[ix], &[&b]));
+    let mut ix = e.close_order_ix_to(&hk, &hk, &sell_pda(n, &hk));
+    refused(send(&mut e.svm, &[ix], &[&h]));
+    ix = e.close_sell_ix_to(&bk, &hk, &sell_pda(n, &hk));
+    expect_custom(send(&mut e.svm, &[ix], &[&b]), code(CardError::OrderStillOpen));
+    assert_eq!((e.held(n), e.sell_order(n, &hk).tokens), (held, held));
+    ok(send(&mut e.svm, &[good], &[&b]));
+}
+
+#[test]
+fn attack_sell_below_the_minimum_or_twice() {
+    let mut e = env();
+    let (h, b) = (e.user(), e.user());
+    let n = e.full(&h, 10 * SOL);
+    let (hk, held) = (h.pubkey(), e.held(n));
+    let half: [u64; LEGS] = std::array::from_fn(|i| held[i] / 2);
+    e.order_sale(&h, &b.pubkey(), n, half);
+    let min = floors(half)[0];
+    expect_custom(e.sell(&b, &hk, n, 0, half[0], min - 1), code(CardError::MinOut));
+    // Pays nothing at all.
+    let mut r = e.route(n);
+    r.take(half[0], e.mints[0], e.leg(n, 0), e.pool_leg(0), &e.hook_accounts(0));
+    let ix = e.sell_ix(&b.pubkey(), &hk, n, 0, &r);
+    expect_custom(send(&mut e.svm, &[ix], &[&b]), code(CardError::MinOut));
+    // Takes one token more than ordered, all of the leg, or none.
+    for t in [half[0] + 1, held[0]] {
+        expect_custom(e.sell(&b, &hk, n, 0, t, 5 * SOL), code(CardError::WrongSale));
+    }
+    let mut r = e.route(n);
+    r.give(SOL, WSOL_MINT, ata(&e.pool, &WSOL_MINT, &TOK), e.card_wsol(n), &[]);
+    let ix = e.sell_ix(&b.pubkey(), &hk, n, 0, &r);
+    expect_custom(send(&mut e.svm, &[ix], &[&b]), code(CardError::WrongSale));
+    // Exactly the minimum is fine; then the leg is done, in this transaction or the next.
+    let r = e.honest_sell(n, 0, half[0], min);
+    let r1 = e.honest_sell(n, 0, half[0] - 1, min);
+    let ixs = [e.sell_ix(&b.pubkey(), &hk, n, 0, &r), e.sell_ix(&b.pubkey(), &hk, n, 0, &r1)];
+    expect_custom(send(&mut e.svm, &ixs, &[&b]), code(CardError::NotHeld));
+    ok(e.sell(&b, &hk, n, 0, half[0], min));
+    expect_custom(e.sell(&b, &hk, n, 0, half[0] - 1, min), code(CardError::NotHeld));
+    assert_eq!(e.held(n)[0], held[0] - half[0]);
+    // A sale that sells only part must still bring the whole minimum.
+    expect_custom(e.sell(&b, &hk, n, 1, half[1] / 2, worth(1, half[1] / 2)), code(CardError::MinOut));
+}
+
+#[test]
+fn a_sale_after_the_holder_took_some_out_scales_the_minimum() {
+    let mut e = env();
+    let (h, b) = (e.user(), e.user());
+    let n = e.full(&h, 10 * SOL);
+    let (hk, held) = (h.pubkey(), e.held(n));
+    e.order_sale(&h, &b.pubkey(), n, held);
+    ok(e.withdraw(&h, n, 5_000, 0));
+    let left = e.held(n);
+    let min = |i: usize| (floors(held)[i] as u128 * left[i] as u128).div_ceil(held[i] as u128) as u64;
+    expect_custom(e.sell(&b, &hk, n, 0, left[0], min(0) - 1), code(CardError::MinOut));
+    ok(e.sell(&b, &hk, n, 0, left[0], min(0)));
+    // Everything out: nothing to sell, and the card can be closed with the order open.
+    ok(e.withdraw(&h, n, 10_000, 0));
+    expect_custom(e.sell(&b, &hk, n, 1, 1, SOL), code(CardError::NotHeld));
+    let ix = e.close_ix(&hk, n);
+    ok(send(&mut e.svm, &[ix], &[&h]));
+    // What was put in the order still comes back.
+    let ix = e.close_sell_ix(&hk, &hk, n);
+    ok(send(&mut e.svm, &[ix], &[&h]));
+    assert!(!exists(&e.svm, &sell_pda(n, &hk)));
+}
+
+#[test]
+fn a_sell_order_expires_or_is_cancelled() {
+    let mut e = env();
+    let (h, b, x) = (e.user(), e.user(), e.user());
+    let n = e.full(&h, SOL);
+    let (hk, held) = (h.pubkey(), e.held(n));
+    e.order_sale(&h, &b.pubkey(), n, held);
+    for who in [&b, &x] {
+        let ix = e.close_sell_ix(&who.pubkey(), &hk, n);
+        expect_custom(send(&mut e.svm, &[ix], &[who]), code(CardError::OrderStillOpen));
+        // Nor can its money be pointed elsewhere.
+        let ix = e.close_sell_ix_to(&who.pubkey(), &who.pubkey(), &sell_pda(n, &hk));
+        refused(send(&mut e.svm, &[ix], &[who]));
+    }
+    // The holder cancels whenever they like and gets it all back.
+    let before = lamports(&e.svm, &hk) + lamports(&e.svm, &sell_pda(n, &hk));
+    let ix = e.close_sell_ix(&hk, &hk, n);
+    ok(send(&mut e.svm, &[ix], &[&h]));
+    assert_eq!(lamports(&e.svm, &hk), before - 5_000);
+    refused(e.sell(&b, &hk, n, 0, held[0], worth(0, held[0])));
+    // Expired: no more sales, and anyone may send the rest home.
+    e.order_sale(&h, &b.pubkey(), n, held);
+    e.pass_time(899);
+    ok(e.sell(&b, &hk, n, 0, held[0], worth(0, held[0])));
+    e.pass_time(1);
+    expect_custom(e.sell(&b, &hk, n, 1, held[1], worth(1, held[1])), code(CardError::OrderExpired));
+    let before = lamports(&e.svm, &hk) + lamports(&e.svm, &sell_pda(n, &hk));
+    let ix = e.close_sell_ix(&x.pubkey(), &hk, n);
+    ok(send(&mut e.svm, &[ix], &[&x]));
+    assert_eq!(lamports(&e.svm, &hk), before);
+}
+
+#[test]
+fn a_sell_order_works_only_while_its_placer_holds_the_card() {
+    let mut e = env();
+    let (h, b, y) = (e.user(), e.user(), e.user());
+    let n = e.full(&h, SOL);
+    let (hk, bk, yk, held) = (h.pubkey(), b.pubkey(), y.pubkey(), e.held(n));
+    e.order_sale(&h, &bk, n, held);
+    e.give_nft(&h, &y, n);
+    let r = e.honest_sell(n, 0, held[0], worth(0, held[0]));
+    // The old order sells nothing of the new holder's, whichever NFT account is named.
+    for who in [hk, yk] {
+        let ix = e.sell_ix_with(&bk, &sell_pda(n, &hk), &hk, &ata(&who, &nft_mint(n), &TOK), n, 0, &r);
+        refused(send(&mut e.svm, &[ix], &[&b]));
+    }
+    // The new holder places their own.
+    e.order_sale(&y, &bk, n, held);
+    let before = lamports(&e.svm, &yk);
+    ok(e.sell(&b, &yk, n, 0, held[0], worth(0, held[0])));
+    assert_eq!(lamports(&e.svm, &yk), before + worth(0, held[0]));
+    let ix = e.close_sell_ix(&hk, &hk, n);
+    ok(send(&mut e.svm, &[ix], &[&h]));
+}
+
+#[test]
+fn attack_a_sell_route_that_steals_or_leaves_a_door_open() {
+    let mut e = env();
+    let (h, b) = (e.user(), e.user());
+    let n = e.full(&h, 10 * SOL);
+    let (hk, bk, held) = (h.pubkey(), b.pubkey(), e.held(n));
+    e.make_wallets(&b);
+    e.order_sale(&h, &bk, n, held);
+    let sol = worth(1, held[1]);
+    let honest = e.honest_sell(n, 1, held[1], sol);
+    let card_sol = lamports(&e.svm, &card_pda(n));
+    let try_it = |e: &mut Env, r: &Route| {
+        let ix = e.sell_ix(&bk, &hk, n, 1, r);
+        send(&mut e.svm, &[ix], &[&b])
+    };
+    let mut r = honest.clone();
+    r.metas.push(AccountMeta::new(bk, false));
+    expect_custom(try_it(&mut e, &r), code(CardError::RouteNamesSigner));
+    // Takes something from another leg too, or into the buyer's own wallet.
+    for i in [0, 2, 5] {
+        let mut r = honest.clone();
+        r.take(1, e.mints[i], e.leg(n, i), ata(&bk, &e.mints[i], &e.programs[i]), &e.hook_accounts(i));
+        refused(try_it(&mut e, &r));
+    }
+    // Pays the SOL to the buyer's wrapped SOL account instead of the card's.
+    let make = create_associated_token_account_idempotent(&bk, &bk, &WSOL_MINT, &TOK);
+    ok(send(&mut e.svm, &[make], &[&b]));
+    let mut r = e.route(n);
+    r.take(held[1], e.mints[1], e.leg(n, 1), e.pool_leg(1), &e.hook_accounts(1));
+    r.give(sol, WSOL_MINT, ata(&e.pool, &WSOL_MINT, &TOK), ata(&bk, &WSOL_MINT, &TOK), &[]);
+    refused(try_it(&mut e, &r));
+    // Pays the card, then takes part of it out again.
+    let mut r = honest.clone();
+    r.take(sol / 2, WSOL_MINT, e.card_wsol(n), ata(&bk, &WSOL_MINT, &TOK), &[]);
+    expect_custom(try_it(&mut e, &r), code(CardError::MinOut));
+    // Hands accounts over or leaves a delegate behind.
+    for target in [e.leg(n, 0), e.leg(n, 1), e.card_wsol(n)] {
+        for op in 0..3 {
+            let mut r = honest.clone();
+            match op {
+                0 => r.approve(1, target, e.pool),
+                1 => r.set_close(target),
+                _ => r.set_owner(target),
+            };
+            // Approvals on the wrapped SOL account end with the account, so either way
+            // nothing may be left behind.
+            if target == e.card_wsol(n) {
+                let before = (e.held(n), lamports(&e.svm, &hk));
+                if try_it(&mut e, &r).is_ok() {
+                    assert!(op == 0 && !exists(&e.svm, &e.card_wsol(n)));
+                    assert_eq!(lamports(&e.svm, &hk), before.1 + sol);
+                    // Put the leg back for the next attempt.
+                    let ix = e.close_sell_ix(&hk, &hk, n);
+                    ok(send(&mut e.svm, &[ix], &[&h]));
+                    e.gift(n, 1, held[1]);
+                    e.order_sale(&h, &bk, n, held);
+                }
+            } else {
+                refused(try_it(&mut e, &r));
+            }
+        }
+    }
+    // Closes the emptied leg account or the SOL account under our feet.
+    for target in [e.leg(n, 1), e.card_wsol(n)] {
+        let mut r = honest.clone();
+        r.close(target, bk);
+        refused(try_it(&mut e, &r));
+        let mut r = honest.clone();
+        r.close(target, e.pool);
+        refused(try_it(&mut e, &r));
+    }
+    // Takes the card's own lamports.
+    let mut r = honest.clone();
+    r.metas.push(AccountMeta::new(card_pda(n), false));
+    r.system_take(1_000, e.pool);
+    refused(try_it(&mut e, &r));
+    // Calls back in.
+    let inner = e.honest_sell(n, 2, held[2], worth(2, held[2]));
+    for ix in [
+        e.sell_ix(&bk, &hk, n, 2, &inner),
+        e.close_sell_ix(&bk, &hk, n),
+        e.withdraw_ix(&hk, n, 10_000, 0),
+    ] {
+        let mut r = honest.clone();
+        r.reenter(&ix);
+        refused(try_it(&mut e, &r));
+    }
+    assert_eq!(e.held(n), held);
+    assert_eq!(lamports(&e.svm, &card_pda(n)), card_sol);
+    ok(try_it(&mut e, &honest));
+}
+
+#[test]
+fn a_sale_leaves_the_waiting_sol_alone() {
+    let mut e = env();
+    let (h, b) = (e.user(), e.user());
+    let n = e.full(&h, SOL);
+    let up = e.top_up_ix(&h.pubkey(), n, SOL);
+    ok(send(&mut e.svm, &[up], &[&h]));
+    let (hk, bk, held, pending, spent) = (h.pubkey(), b.pubkey(), e.held(n), e.card(n).pending, e.card(n).spent);
+    let card_sol = lamports(&e.svm, &card_pda(n));
+    // A buy order and a sell order open together, worked through in turns.
+    let ix = e.place_ix(&hk, n, &bk, mins(pending), e.now() + 900, FEE);
+    ok(send(&mut e.svm, &[ix], &[&h]));
+    e.order_sale(&h, &bk, n, held);
+    ok(e.sell(&b, &hk, n, 0, held[0], worth(0, held[0])));
+    assert_eq!((e.card(n).pending, e.card(n).spent), (pending, spent));
+    assert_eq!(lamports(&e.svm, &card_pda(n)), card_sol);
+    ok(e.fill(&b, &hk, n, 0, pending[0], rate(0, pending[0])));
+    // The leg's sale is used up; what was bought since is not for sale.
+    expect_custom(e.sell(&b, &hk, n, 0, 1_000, SOL), code(CardError::NotHeld));
+    // Bought before it was sold: only the ordered amount goes.
+    ok(e.fill(&b, &hk, n, 1, pending[1], rate(1, pending[1])));
+    expect_custom(e.sell(&b, &hk, n, 1, held[1] + 1, SOL), code(CardError::WrongSale));
+    ok(e.sell(&b, &hk, n, 1, held[1], worth(1, held[1])));
+    assert_eq!(e.held(n)[1], rate(1, pending[1]));
+    for i in 2..LEGS {
+        ok(e.sell(&b, &hk, n, i, held[i], worth(i, held[i])));
+        ok(e.fill(&b, &hk, n, i, pending[i], rate(i, pending[i])));
+    }
+    assert_eq!((e.card(n).pending, e.held(n)), ([0; LEGS], e.card(n).amounts));
+    assert_eq!(lamports(&e.svm, &card_pda(n)), card_sol - pending.iter().sum::<u64>());
+}
+
+#[test]
+fn attack_wrapped_sol_already_there_is_not_the_routes() {
+    let mut e = env();
+    let (h, b) = (e.user(), e.user());
+    let n = e.full(&h, SOL);
+    let (hk, bk, held) = (h.pubkey(), b.pubkey(), e.held(n));
+    let make = create_associated_token_account_idempotent(&bk, &card_pda(n), &WSOL_MINT, &TOK);
+    // Lamports sent without a sync, so the balance does not show them yet.
+    let gift = solana_system_interface::instruction::transfer(&bk, &e.card_wsol(n), SOL / 10);
+    ok(send(&mut e.svm, &[make, gift], &[&b]));
+    e.order_sale(&h, &bk, n, held);
+    let min = floors(held)[0];
+    expect_custom(e.sell(&b, &hk, n, 0, held[0], min - 1), code(CardError::MinOut));
+    let (hb, bb, cb) = (lamports(&e.svm, &hk), lamports(&e.svm, &bk), lamports(&e.svm, &card_pda(n)));
+    let was = lamports(&e.svm, &e.card_wsol(n));
+    ok(e.sell(&b, &hk, n, 0, held[0], min));
+    // The holder gets the sale; what was lying there stays with the card; the buyer
+    // gets no rent it did not front.
+    assert_eq!(lamports(&e.svm, &hk), hb + min);
+    assert_eq!(lamports(&e.svm, &card_pda(n)), cb + was);
+    assert_eq!(lamports(&e.svm, &bk), bb + FEE - 5_000);
+    assert!(!exists(&e.svm, &e.card_wsol(n)));
+}
+
+#[test]
+fn attack_sol_sent_ahead_to_the_sell_order_address() {
+    let mut e = env();
+    let (h, b) = (e.user(), e.user());
+    let n = e.full(&h, SOL);
+    let (hk, key, held) = (h.pubkey(), sell_pda(n, &h.pubkey()), e.held(n));
+    for ahead in [1_000_000, SOL] {
+        let ix = solana_system_interface::instruction::transfer(&b.pubkey(), &key, ahead);
+        ok(send(&mut e.svm, &[ix], &[&b]));
+        e.order_sale(&h, &b.pubkey(), n, held);
+        let ix = e.close_sell_ix(&hk, &hk, n);
+        ok(send(&mut e.svm, &[ix], &[&h]));
+        assert!(!exists(&e.svm, &key));
+        e.svm.expire_blockhash();
+    }
+}
+
+#[test]
+fn a_paused_or_frozen_stock_does_not_hold_up_the_other_sales() {
+    let mut e = env();
+    let (h, b) = (e.user(), e.user());
+    let n = e.full(&h, SOL);
+    let (hk, held) = (h.pubkey(), e.held(n));
+    e.order_sale(&h, &b.pubkey(), n, held);
+    let (m0, m1, l1) = (e.mints[0], e.mints[1], e.leg(n, 1));
+    e.set_paused(&m0, true);
+    e.freeze(&l1, &m1);
+    for i in 0..2 {
+        refused(e.sell(&b, &hk, n, i, held[i], worth(i, held[i])));
+        assert_eq!(e.sell_order(n, &hk).tokens[i], held[i]);
+    }
+    for i in 2..LEGS {
+        ok(e.sell(&b, &hk, n, i, held[i], worth(i, held[i])));
+    }
+    e.set_paused(&m0, false);
+    ok(e.sell(&b, &hk, n, 0, held[0], worth(0, held[0])));
+}
+
+#[test]
+fn tidy_sell_closes_only_empty_in_between_accounts() {
+    let mut e = env();
+    let (h, b, x) = (e.user(), e.user(), e.user());
+    let n = e.full(&h, SOL);
+    let (hk, bk, held) = (h.pubkey(), b.pubkey(), e.held(n));
+    e.order_sale(&h, &bk, n, held);
+    let admin = e.admin.insecure_clone();
+    for program in [TOK, T22] {
+        let mint = create_legacy_mint(&mut e.svm, &admin, 6, program).pubkey();
+        let acc = ata(&card_pda(n), &mint, &program);
+        let make = create_associated_token_account_idempotent(&bk, &card_pda(n), &mint, &program);
+        let leg = if program == TOK { 0 } else { 1 };
+        let r = e.honest_sell(n, leg, held[leg], worth(leg, held[leg]));
+        let before = lamports(&e.svm, &bk);
+        let ixs = [make.clone(), e.sell_ix(&bk, &hk, n, leg, &r), e.tidy_sell_ix(&bk, &hk, n, &acc, &program)];
+        ok(send(&mut e.svm, &ixs, &[&b]));
+        assert!(!exists(&e.svm, &acc));
+        assert_eq!(lamports(&e.svm, &bk), before + FEE - 5_000);
+        ok(send(&mut e.svm, &[make], &[&b]));
+        let ix = e.tidy_sell_ix(&x.pubkey(), &hk, n, &acc, &program);
+        expect_custom(send(&mut e.svm, &[ix], &[&x]), code(CardError::NotBuyer));
+        mint_to(&mut e.svm, &admin, &program, &mint, &acc, 7);
+        let ix = e.tidy_sell_ix(&bk, &hk, n, &acc, &program);
+        ok(send(&mut e.svm, &[ix], &[&b]));
+        assert_eq!(balance(&e.svm, &acc), 7);
+    }
+    // Never a leg account, even one a sale has emptied.
+    let (leg, program) = (e.leg(n, 0), e.programs[0]);
+    assert_eq!(e.held(n)[0], 0);
+    let ix = e.tidy_sell_ix(&bk, &hk, n, &leg, &program);
+    refused(send(&mut e.svm, &[ix], &[&b]));
+    e.pass_time(900);
+    let mint = create_legacy_mint(&mut e.svm, &admin, 6, TOK).pubkey();
+    let ix = e.tidy_sell_ix(&bk, &hk, n, &ata(&card_pda(n), &mint, &TOK), &TOK);
+    expect_custom(send(&mut e.svm, &[ix], &[&b]), code(CardError::OrderExpired));
+}
+
+/// Leg 0 with a transfer hook that lives in a program of its own. (`env_with(Allow)`
+/// alone cannot be sold through the test swap: there the hook program and the swap
+/// program are one, and the runtime refuses the call back into it.) Gives the accounts
+/// a transfer of leg 0 needs.
+fn hook_elsewhere(e: &mut Env, extra: Option<(Pubkey, bool)>) -> Vec<Pubkey> {
+    let hook = Pubkey::new_from_array([7; 32]);
+    e.svm.add_program(hook, &so("test/card_test_prog.so")).unwrap();
+    let mut m = e.svm.get_account(&e.mints[0]).unwrap();
+    m.data[202..234].copy_from_slice(hook.as_ref());
+    e.svm.set_account(e.mints[0], m).unwrap();
+    let n = extra.is_some() as u32;
+    let mut v = card_test_prog::EXECUTE.to_vec();
+    v.extend_from_slice(&(4 + 35 * n).to_le_bytes());
+    v.extend_from_slice(&n.to_le_bytes());
+    if let Some((k, signer)) = extra {
+        v.push(0);
+        v.extend_from_slice(k.as_ref());
+        v.extend_from_slice(&[signer as u8, 0]);
+    }
+    let at = Pubkey::find_program_address(&[b"extra-account-metas", e.mints[0].as_ref()], &hook).0;
+    let lamports = e.svm.minimum_balance_for_rent_exemption(v.len());
+    e.svm.set_account(at, solana_account::Account { lamports, data: v, owner: hook, executable: false, rent_epoch: 0 }).unwrap();
+    [at, hook].into_iter().chain(extra.map(|x| x.0)).collect()
+}
+
+#[test]
+fn a_stock_with_a_transfer_hook_can_be_sold() {
+    // None; the card itself, asked for as a signer (the hook fails if it gets anybody's
+    // signature); a hook that refuses; one that calls back into the card program.
+    for (extra, sells) in [
+        (None, true),
+        (Some((card_pda(1), true)), true),
+        (Some((SYSTEM, false)), false),
+        (Some((sharp_card::id(), false)), false),
+    ] {
+        let mut e = env_with(Hook::Allow);
+        let hook = hook_elsewhere(&mut e, extra);
+        let (h, b) = (e.user(), e.user());
+        let n = e.create(&h, SOL);
+        assert_eq!(n, 1);
+        for i in 0..LEGS {
+            e.make_leg(&h, n, i);
+        }
+        // Leg 0 is bought through the hook as well.
+        let p = e.card(n).pending;
+        let mut r = e.route(n);
+        r.take(p[0], WSOL_MINT, e.card_wsol(n), ata(&e.pool, &WSOL_MINT, &TOK), &[]);
+        r.give(rate(0, p[0]), e.mints[0], e.pool_leg(0), e.leg(n, 0), &hook);
+        let bought = try_route(&mut e, &h, n, 0, p[0], 1, &r);
+        if sells {
+            ok(bought);
+        } else {
+            refused(bought);
+            e.gift(n, 0, rate(0, p[0]));
+        }
+        e.swap(&h, n, 1, p[1], rate(1, p[1]));
+        let (hk, held) = (h.pubkey(), e.held(n));
+        e.order_sale(&h, &b.pubkey(), n, held);
+        let sale = |e: &Env, t: u64, sol: u64| {
+            let mut r = e.route(n);
+            r.take(t, e.mints[0], e.leg(n, 0), e.pool_leg(0), &hook);
+            r.give(sol, WSOL_MINT, ata(&e.pool, &WSOL_MINT, &TOK), e.card_wsol(n), &[]);
+            e.sell_ix(&b.pubkey(), &hk, n, 0, &r)
+        };
+        let before = lamports(&e.svm, &hk);
+        if sells {
+            let ix = sale(&e, held[0], floors(held)[0] - 1);
+            expect_custom(send(&mut e.svm, &[ix], &[&b]), code(CardError::MinOut));
+            let ix = sale(&e, held[0], worth(0, held[0]));
+            let m = ok(send(&mut e.svm, &[ix], &[&b]));
+            assert!(m.logs.iter().any(|l| l.contains(&format!("Program {} invoke [4]", hook[1]))), "the hook ran");
+            assert_eq!(lamports(&e.svm, &hk), before + worth(0, held[0]));
+            assert_eq!(e.held(n)[0], 0);
+        } else {
+            let ix = sale(&e, held[0], worth(0, held[0]));
+            refused(send(&mut e.svm, &[ix], &[&b]));
+            assert_eq!((e.held(n), lamports(&e.svm, &hk)), (held, before));
+        }
+        // Either way the other leg sells.
+        ok(e.sell(&b, &hk, n, 1, held[1], worth(1, held[1])));
+    }
+}
+
+/// A token account can hold more SOL than its rent: somebody sent it some, or the
+/// network lowered the rent since. The route closes such an account and makes it again,
+/// byte for byte the same, and somebody pockets the difference.
+#[test]
+fn attack_a_route_that_remakes_a_card_account_to_take_the_sol_in_it() {
+    let mut e = env();
+    let (h, b) = (e.user(), e.user());
+    let n = e.full(&h, 10 * SOL);
+    let up = e.top_up_ix(&h.pubkey(), n, SOL);
+    ok(send(&mut e.svm, &[up], &[&h]));
+    let (hk, bk, card, pool) = (h.pubkey(), b.pubkey(), card_pda(n), e.pool);
+    let admin = e.admin.insecure_clone();
+    let mid = create_legacy_mint(&mut e.svm, &admin, 6, TOK).pubkey();
+    let mid_ata = ata(&card, &mid, &TOK);
+    let mut ixs = vec![
+        create_associated_token_account(&bk, &card, &mid, &TOK),
+        solana_system_interface::instruction::transfer(&bk, &pool, SOL),
+        solana_system_interface::instruction::transfer(&bk, &mid_ata, SOL / 10),
+    ];
+    for i in 0..3 {
+        ixs.push(solana_system_interface::instruction::transfer(&bk, &e.leg(n, i), SOL / 10));
+    }
+    ok(send(&mut e.svm, &ixs, &[&b]));
+    let (held, p) = (e.held(n), e.card(n).pending);
+    e.order_sale(&h, &bk, n, held);
+    let ix = e.place_ix(&hk, n, &bk, mins(p), e.now() + 900, FEE);
+    ok(send(&mut e.svm, &[ix], &[&h]));
+    let sol = |e: &Env, k: Pubkey| lamports(&e.svm, &k);
+    let rent = |e: &Env, k: Pubkey| e.svm.minimum_balance_for_rent_exemption(e.svm.get_account(&k).unwrap().data.len());
+
+    // Selling leg 0: the traded account itself, another leg's, an in-between one.
+    let (l0, l1) = (e.leg(n, 0), e.leg(n, 1));
+    let mut own = e.honest_sell(n, 0, held[0], worth(0, held[0]));
+    own.close_and_remake(l0, pool, card, e.mints[0], T22, rent(&e, l0));
+    let mut other = e.honest_sell(n, 0, held[0], worth(0, held[0]));
+    other.take(held[1], e.mints[1], l1, e.pool_leg(1), &[]);
+    other.close_and_remake(l1, pool, card, e.mints[1], T22, rent(&e, l1));
+    other.give(held[1], e.mints[1], e.pool_leg(1), l1, &[]);
+    let mut between = e.honest_sell(n, 0, held[0], worth(0, held[0]));
+    between.close_and_remake(mid_ata, pool, card, mid, TOK, rent(&e, mid_ata));
+    for (name, r, at) in [("own leg", own, l0), ("other leg", other, l1), ("in-between", between, mid_ata)] {
+        let was = sol(&e, at);
+        let ix = e.sell_ix(&bk, &hk, n, 0, &r);
+        expect_custom(send(&mut e.svm, &[ix], &[&b]), code(CardError::CardTampered));
+        assert_eq!(sol(&e, at), was, "{name}");
+    }
+
+    // The same while buying leg 2.
+    let l2 = e.leg(n, 2);
+    let mut own = e.route(n);
+    own.take(p[2], WSOL_MINT, e.card_wsol(n), ata(&pool, &WSOL_MINT, &TOK), &[]);
+    own.take(held[2], e.mints[2], l2, e.pool_leg(2), &[]);
+    own.close_and_remake(l2, pool, card, e.mints[2], T22, rent(&e, l2));
+    own.give(held[2] + rate(2, p[2]), e.mints[2], e.pool_leg(2), l2, &[]);
+    let ix = e.fill_ix(&bk, &hk, n, 2, &own);
+    expect_custom(send(&mut e.svm, &[ix], &[&b]), code(CardError::CardTampered));
+
+    // Left alone, everything still trades, and SOL arriving in an account is fine.
+    let mut r = e.honest_sell(n, 0, held[0], worth(0, held[0]));
+    r.system_give(5, l0);
+    r.system_give(5, mid_ata);
+    let ix = e.sell_ix(&bk, &hk, n, 0, &r);
+    ok(send(&mut e.svm, &[ix], &[&b]));
+    ok(e.fill(&b, &hk, n, 2, p[2], rate(2, p[2])));
+}
+
+#[test]
+fn a_sell_route_through_an_in_between_token_and_its_limits() {
+    let mut e = env();
+    let (h, b) = (e.user(), e.user());
+    let n = e.full(&h, 10 * SOL);
+    let (hk, bk, held, pool) = (h.pubkey(), b.pubkey(), e.held(n), e.pool);
+    let admin = e.admin.insecure_clone();
+    let mid = create_legacy_mint(&mut e.svm, &admin, 6, TOK).pubkey();
+    let (card_mid, pool_mid) = (ata(&card_pda(n), &mid, &TOK), ata(&pool, &mid, &TOK));
+    let ixs = [
+        create_associated_token_account(&bk, &pool, &mid, &TOK),
+        create_associated_token_account(&bk, &card_pda(n), &mid, &TOK),
+    ];
+    ok(send(&mut e.svm, &ixs, &[&b]));
+    mint_to(&mut e.svm, &admin, &TOK, &mid, &pool_mid, 1_000_000);
+    // 40 of it are the card's from before.
+    mint_to(&mut e.svm, &admin, &TOK, &mid, &card_mid, 40);
+    e.order_sale(&h, &bk, n, held);
+    let route = |e: &Env, i: usize, back: u64| {
+        let mut r = e.route(n);
+        r.take(held[i], e.mints[i], e.leg(n, i), e.pool_leg(i), &[]);
+        r.give(500, mid, pool_mid, card_mid, &[]);
+        r.take(back, mid, card_mid, pool_mid, &[]);
+        r.give(worth(i, held[i]), WSOL_MINT, ata(&e.pool, &WSOL_MINT, &TOK), e.card_wsol(n), &[]);
+        e.sell_ix(&bk, &hk, n, i, &r)
+    };
+    let ix = route(&e, 0, 501);
+    expect_custom(send(&mut e.svm, &[ix], &[&b]), code(CardError::CardTampered));
+    let ix = route(&e, 0, 500);
+    ok(send(&mut e.svm, &[ix], &[&b]));
+    let ix = route(&e, 5, 460);
+    ok(send(&mut e.svm, &[ix], &[&b]));
+    assert_eq!(balance(&e.svm, &card_mid), 80);
+}
+
+#[test]
+fn attack_a_sell_route_that_names_a_leg_the_card_has_no_account_for() {
+    let mut e = env();
+    let (h, b) = (e.user(), e.user());
+    let n = e.create(&h, SOL);
+    let p = e.card(n).pending;
+    e.swap(&h, n, 0, p[0], rate(0, p[0]));
+    let (hk, bk, held, leg5) = (h.pubkey(), b.pubkey(), e.held(n), e.leg(n, 5));
+    e.order_sale(&h, &bk, n, held);
+    let make = create_associated_token_account(&card_pda(n), &card_pda(n), &e.mints[5], &TOK);
+    let mut r = e.honest_sell(n, 0, held[0], worth(0, held[0]));
+    r.reenter(&make);
+    r.set_owner(leg5);
+    let fund = solana_system_interface::instruction::transfer(&bk, &leg5, SOL / 100);
+    let ixs = [fund, e.sell_ix(&bk, &hk, n, 0, &r)];
+    expect_custom(send(&mut e.svm, &ixs, &[&b]), code(CardError::BadAccounts));
+    // An account the route does make for the card must be the card's alone.
+    let admin = e.admin.insecure_clone();
+    let mid = create_legacy_mint(&mut e.svm, &admin, 6, TOK).pubkey();
+    let card_mid = ata(&card_pda(n), &mid, &TOK);
+    let mut r = e.honest_sell(n, 0, held[0], worth(0, held[0]));
+    r.reenter(&create_associated_token_account(&card_pda(n), &card_pda(n), &mid, &TOK));
+    r.approve(u64::MAX, card_mid, e.pool);
+    let fund = solana_system_interface::instruction::transfer(&bk, &card_mid, SOL / 100);
+    let ixs = [fund, e.sell_ix(&bk, &hk, n, 0, &r)];
+    expect_custom(send(&mut e.svm, &ixs, &[&b]), code(CardError::CardTampered));
+}
+
+#[test]
+fn attack_one_kind_of_order_used_as_the_other() {
+    let mut e = env();
+    let (h, b) = (e.user(), e.user());
+    let n = e.full(&h, SOL);
+    let up = e.top_up_ix(&h.pubkey(), n, SOL);
+    ok(send(&mut e.svm, &[up], &[&h]));
+    let (hk, bk, held, p) = (h.pubkey(), b.pubkey(), e.held(n), e.card(n).pending);
+    let nft = ata(&hk, &nft_mint(n), &TOK);
+    // Both are open, with the same buyer.
+    let ix = e.place_ix(&hk, n, &bk, mins(p), e.now() + 900, FEE);
+    ok(send(&mut e.svm, &[ix], &[&h]));
+    e.order_sale(&h, &bk, n, held);
+    let (buy, sell) = (order_pda(n, &hk), sell_pda(n, &hk));
+    let mid = create_legacy_mint(&mut e.svm, &b, 6, TOK).pubkey();
+    let stray = ata(&card_pda(n), &mid, &TOK);
+    ok(send(&mut e.svm, &[create_associated_token_account(&bk, &card_pda(n), &mid, &TOK)], &[&b]));
+    let mut tidy = e.tidy_ix(&bk, &hk, n, &stray, &TOK);
+    tidy.accounts[1].pubkey = sell;
+    let mut tidy_sell = e.tidy_sell_ix(&bk, &hk, n, &stray, &TOK);
+    tidy_sell.accounts[1].pubkey = buy;
+    let wrong = [
+        e.sell_ix_with(&bk, &buy, &hk, &nft, n, 0, &e.honest_sell(n, 0, 1_000, worth(0, 1_000))),
+        e.fill_ix_with(&bk, &sell, &nft, n, 0, &e.honest(n, 0, p[0], rate(0, p[0]))),
+        tidy,
+        tidy_sell,
+    ];
+    for ix in wrong {
+        // Anchor: the account is of another type.
+        expect_custom(send(&mut e.svm, &[ix], &[&b]), 3002);
+    }
+    for ix in [e.close_order_ix_to(&hk, &hk, &sell), e.close_sell_ix_to(&hk, &hk, &buy)] {
+        expect_custom(send(&mut e.svm, &[ix], &[&h]), 3002);
+    }
+    // Closing one leaves the other.
+    let ix = e.close_order_ix(&hk, &hk, n);
+    ok(send(&mut e.svm, &[ix], &[&h]));
+    e.sell_all(&b, &hk, n);
+}
+
+#[test]
+fn a_sell_order_works_again_when_the_card_comes_back() {
+    let mut e = env();
+    let (h, b, y) = (e.user(), e.user(), e.user());
+    let n = e.full(&h, SOL);
+    let (hk, yk, held) = (h.pubkey(), y.pubkey(), e.held(n));
+    e.order_sale(&h, &b.pubkey(), n, held);
+    e.give_nft(&h, &y, n);
+    e.order_sale(&y, &b.pubkey(), n, held);
+    refused(e.sell(&b, &hk, n, 0, held[0], worth(0, held[0])));
+    e.give_nft(&y, &h, n);
+    // Documented. The other holder's order is now the one that does nothing.
+    refused(e.sell(&b, &yk, n, 0, held[0], worth(0, held[0])));
+    ok(e.sell(&b, &hk, n, 0, held[0], worth(0, held[0])));
+    e.pass_time(900);
+    expect_custom(e.sell(&b, &hk, n, 1, held[1], worth(1, held[1])), code(CardError::OrderExpired));
+}
+
+#[test]
+fn the_holder_account_of_a_sale_can_be_the_buyer_empty_or_a_programs() {
+    let mut e = env();
+    let (h, b) = (e.user(), e.user());
+    let n = e.full(&h, 10 * SOL);
+    let (hk, held) = (h.pubkey(), e.held(n));
+    // The holder names their own wallet as the buyer.
+    e.order_sale(&h, &hk, n, held);
+    let before = lamports(&e.svm, &hk);
+    let own = e.sell(&h, &hk, n, 0, held[0], worth(0, held[0]));
+    ok(own);
+    assert_eq!(lamports(&e.svm, &hk), before + worth(0, held[0]) + FEE - 5_000);
+    let ix = e.close_sell_ix(&hk, &hk, n);
+    ok(send(&mut e.svm, &[ix], &[&h]));
+    // A wallet with nothing left in it since.
+    let mut t = held;
+    t[0] = 0;
+    e.order_sale(&h, &b.pubkey(), n, t);
+    let all = lamports(&e.svm, &hk);
+    let ix = solana_system_interface::instruction::transfer(&hk, &b.pubkey(), all);
+    ok(send(&mut e.svm, &[ix], &[&b, &h]));
+    assert_eq!(lamports(&e.svm, &hk), 0);
+    // Solana lets no wallet hold less than its rent: a very small sale waits until the
+    // wallet has some SOL, and sells nothing meanwhile.
+    let dust = held[1] / 100_000;
+    assert!(worth(1, dust) < e.svm.minimum_balance_for_rent_exemption(0));
+    let now = e.held(n);
+    refused(e.sell(&b, &hk, n, 1, dust, worth(1, dust).max(1)));
+    assert_eq!(e.held(n), now);
+    ok(e.sell(&b, &hk, n, 1, held[1], worth(1, held[1])));
+    assert_eq!(lamports(&e.svm, &hk), worth(1, held[1]));
+    // A wallet that belongs to a program (a multisig, say) and holds data.
+    let was = lamports(&e.svm, &hk);
+    e.svm
+        .set_account(hk, solana_account::Account { lamports: was, data: vec![1; 40], owner: card_test_prog::id(), executable: false, rent_epoch: 0 })
+        .unwrap();
+    ok(e.sell(&b, &hk, n, 2, held[2], worth(2, held[2])));
+    assert_eq!(lamports(&e.svm, &hk), was + worth(2, held[2]));
+}
+
+/// The longest account list a transaction can carry (64 with a lookup table), with every
+/// other leg account of the card and the most data, stays inside the heap.
+#[test]
+fn a_sale_with_the_longest_route_fits() {
+    let mut e = env();
+    let (h, b) = (e.user(), e.user());
+    let n = e.full(&h, 10 * SOL);
+    let (hk, bk, held) = (h.pubkey(), b.pubkey(), e.held(n));
+    e.order_sale(&h, &bk, n, held);
+    let mut r = e.honest_sell(n, 0, held[0], worth(0, held[0]));
+    for i in 1..LEGS {
+        r.i(e.leg(n, i), true);
+    }
+    let count = |e: &Env, r: &Route| {
+        let mut k: Vec<Pubkey> = e.sell_ix(&bk, &hk, n, 0, r).accounts.iter().map(|m| m.pubkey).collect();
+        k.sort();
+        k.dedup();
+        k.len()
+    };
+    // The card program and the compute budget program are the other two.
+    while count(&e, &r) < 62 {
+        r.i(Pubkey::new_unique(), true);
+    }
+    let ix = e.sell_ix(&bk, &hk, n, 0, &r);
+    let m = ok(send(&mut e.svm, &[ix], &[&b]));
+    println!("sell_leg with {} route accounts: {} CU", r.metas.len(), m.compute_units_consumed);
+}
+
+/// SOL sent to the card's wrapped SOL account shows in its balance only once somebody
+/// syncs it. A route that does so inside the swap would pay for the sale with SOL the
+/// card already had.
+#[test]
+fn attack_a_sell_route_that_passes_off_sol_the_card_already_had() {
+    let mut e = env();
+    let (h, b) = (e.user(), e.user());
+    let n = e.full(&h, 10 * SOL);
+    let (hk, bk, held, wsol) = (h.pubkey(), b.pubkey(), e.held(n), e.card_wsol(n));
+    e.order_sale(&h, &bk, n, held);
+    let due = worth(0, held[0]);
+    let ixs = [
+        create_associated_token_account(&bk, &card_pda(n), &WSOL_MINT, &TOK),
+        solana_system_interface::instruction::transfer(&bk, &wsol, due),
+    ];
+    ok(send(&mut e.svm, &ixs, &[&b]));
+    assert_eq!(balance(&e.svm, &wsol), 0, "sent, not synced");
+    let sync = Instruction::new_with_bytes(TOK, &[17], vec![AccountMeta::new(wsol, false)]);
+    let mut r = e.honest_sell(n, 0, held[0], 1);
+    r.reenter(&sync);
+    let ix = e.sell_ix(&bk, &hk, n, 0, &r);
+    expect_custom(send(&mut e.svm, &[ix], &[&b]), code(CardError::MinOut));
+    // Paid for honestly the sale goes through; the holder gets what it brought and the
+    // SOL that was there stays with the card.
+    let (holder, card) = (lamports(&e.svm, &hk), lamports(&e.svm, &card_pda(n)));
+    let mut r = e.honest_sell(n, 0, held[0], due);
+    r.reenter(&sync);
+    let ix = e.sell_ix(&bk, &hk, n, 0, &r);
+    ok(send(&mut e.svm, &[ix], &[&b]));
+    assert_eq!(lamports(&e.svm, &hk), holder + due);
+    let rent = e.svm.minimum_balance_for_rent_exemption(165);
+    assert_eq!(lamports(&e.svm, &card_pda(n)), card + due + rent);
 }
