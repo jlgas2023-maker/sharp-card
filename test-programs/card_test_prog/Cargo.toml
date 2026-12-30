@@ -1,0 +1,20 @@
+[package]
+name = "card_test_prog"
+version = "0.1.0"
+description = "Test-only stand-in for a swap program and a transfer hook. Never deployed."
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "lib"]
+name = "card_test_prog"
+
+[features]
+default = []
+no-entrypoint = []
+
+[dependencies]
+anchor-lang = "1.2.2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))', 'cfg(feature, values("custom-heap", "custom-panic"))'] }

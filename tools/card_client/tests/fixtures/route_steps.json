@@ -1,0 +1,95 @@
+[
+ {
+  "pools": [
+   "Meteora DLMM Pro",
+   "Whirlpool"
+  ],
+  "in": "160000000",
+  "out": "6133905",
+  "slippage_bps": 100,
+  "data": "5RfLl3rjrSoCAAAA0gAAAABkAAEvAABkAQIAaIkJAAAAAJGYXQAAAAAAZAAA"
+ },
+ {
+  "pools": [
+   "Whirlpool",
+   "Whirlpool",
+   "Whirlpool"
+  ],
+  "in": "160000000",
+  "out": "6278144",
+  "slippage_bps": 100,
+  "data": "5RfLl3rjrSoDAAAAEQFkAAEvAABkAQIvAQBkAgMAaIkJAAAAAADMXwAAAAAAZAAA"
+ },
+ {
+  "pools": [
+   "Manifest",
+   "Raydium CLMM"
+  ],
+  "in": "160000000",
+  "out": "174781",
+  "slippage_bps": 100,
+  "data": "5RfLl3rjrSoCAAAAdAFkAAEoZAECAGiJCQAAAAC9qgIAAAAAAGQAAA=="
+ },
+ {
+  "pools": [
+   "Meteora DAMM v2"
+  ],
+  "in": "200000000",
+  "out": "1662616978909",
+  "slippage_bps": 100,
+  "data": "5RfLl3rjrSoBAAAATWQAAQDC6wsAAAAA3cWxG4MBAABkAAA="
+ },
+ {
+  "pools": [
+   "Whirlpool",
+   "Meteora DLMM",
+   "Manifest"
+  ],
+  "in": "80000000",
+  "out": "3141970",
+  "slippage_bps": 100,
+  "data": "5RfLl3rjrSoDAAAAEQFkAAFLAAAAAGQBAnQBZAIDALTEBAAAAABS8S8AAAAAAGQAAA=="
+ },
+ {
+  "pools": [
+   "Raydium CLMM",
+   "Raydium CLMM"
+  ],
+  "in": "80000000",
+  "out": "87363",
+  "slippage_bps": 100,
+  "data": "5RfLl3rjrSoCAAAAGmQAAShkAQIAtMQEAAAAAENVAQAAAAAAZAAA"
+ },
+ {
+  "pools": [
+   "Meteora DLMM",
+   "Whirlpool"
+  ],
+  "in": "80000000",
+  "out": "2282961",
+  "slippage_bps": 100,
+  "data": "5RfLl3rjrSoCAAAAJmQAAS8AAGQBAgC0xAQAAAAA0dUiAAAAAABkAAA="
+ },
+ {
+  "pools": [
+   "Manifest",
+   "ZeroFi",
+   "Manifest"
+  ],
+  "in": "160000000",
+  "out": "13133731",
+  "slippage_bps": 100,
+  "data": "5RfLl3rjrSoDAAAAdABkAAHkZAECdAFkAgMAaIkJAAAAAKNnyAAAAAAAZAAA"
+ },
+ {
+  "pools": [
+   "BisonFi",
+   "ZeroFi",
+   "Manifest"
+  ],
+  "in": "80000000",
+  "out": "6567365",
+  "slippage_bps": 100,
+  "data": "5RfLl3rjrSoDAAAAzQFkAAHkZAECdAFkAgMAtMQEAAAAAMU1ZAAAAAAAZAAA"
+ }
+]

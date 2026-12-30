@@ -1,0 +1,27 @@
+[package]
+name = "card_client"
+version = "0.1.0"
+description = "Builds unsigned sharp_card transactions for a wallet to sign. Sends nothing."
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "card_tx"
+path = "src/bin/card_tx.rs"
+
+[dependencies]
+sharp_card = { path = "../../programs/sharp_card", features = ["no-entrypoint"] }
+anchor-lang = "1.2.2"
+solana-message = { version = "4", features = ["serde"] }
+solana-transaction = { version = "4", features = ["serde"] }
+solana-hash = "4"
+base64 = "0.22"
+bincode = "1"
+serde_json = "1"
+
+[dev-dependencies]
+# For tests/mainnet_copy.rs; the same versions the program's own tests use.
+litesvm = "0.15.0"
+solana-account = "4"
+solana-keypair = "3"
+solana-signer = "3"

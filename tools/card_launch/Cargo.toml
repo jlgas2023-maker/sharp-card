@@ -1,0 +1,16 @@
+[package]
+name = "card_launch"
+version = "0.1.0"
+description = "Addresses, checks and the one signed transaction the launch scripts need. Sends nothing, never deployed."
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+card_client = { path = "../card_client" }
+anchor-lang = "1.2.2"
+solana-message = { version = "4", features = ["serde"] }
+solana-transaction = { version = "4", features = ["serde", "wincode"] }
+solana-signer = "3"
+solana-keypair = "3"
+base64 = "0.22"
+bincode = "1"
