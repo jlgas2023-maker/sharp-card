@@ -11,14 +11,13 @@ program's `transfer_card`, which checks what the card holds at that moment.
 **Status on 2026-12-30: live on Solana mainnet, still upgradeable, not locked.** Its
 program id is `GArX3Y4sU1g5iyBiNXsAC9hUYCDaMn7ZPUTRYSqzAWLG`. The wallet that deployed it is
 its upgrade authority and can still replace it. The build on chain is hash
-`d9a18cda1538c61e39138ef86a7485514224710a49f209807d057a2cd8061442`, made from commit
-`72e39d5d0a5d99ad838f87fcd3d38b9dbfcff2d6`. It has the one-signature buy (`place_order`,
-`fill_leg`, `tidy`, `close_order`). It does not have the one-signature sale
-(`place_sell_order`, `sell_leg`, `tidy_sell`, `close_sell_order`), also described below.
-That arrives with the next run of `launch/6_upgrade.sh`, which had not been run when this
-was written. Compare the hash on chain with `launch/verified-build.env` to see which build is
-live, and look the address up in an explorer to see whether it still has an upgrade
-authority.
+`36cea0fd56c589d2a3a1235036a73477f124a6ee22645ab964c2f2fab6233829`, made from commit
+`bf105371f1f4b8b588e19d754072dfe82c9d1c25`. It has the one-signature buy (`place_order`,
+`fill_leg`, `tidy`, `close_order`) and the one-signature sale (`place_sell_order`,
+`sell_leg`, `tidy_sell`, `close_sell_order`). The card page is open to the public at
+https://card.investwithmeh.io. Compare the hash on chain with `launch/verified-build.env` to
+see which build is live, and look the address up in an explorer to see whether it still has
+an upgrade authority.
 
 ## What a holder should know first
 

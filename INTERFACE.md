@@ -14,9 +14,8 @@ Program id: `GArX3Y4sU1g5iyBiNXsAC9hUYCDaMn7ZPUTRYSqzAWLG`
 Four new instructions and one new account. A holder signs one sell order, and a buyer named
 in it sells tokens out of the card, leg by leg. The SOL goes straight to the holder's
 wallet. Every older instruction has the same accounts, data and codes as before, and cards
-and buy orders made before the upgrade work unchanged. None of this is on chain until
-`launch/6_upgrade.sh` has been run with the new build; before that these instructions fail
-with 101 (unknown instruction).
+and buy orders made before the upgrade work unchanged. This is the build
+that is live on mainnet now (source commit `bf105371f1f4b8b588e19d754072dfe82c9d1c25`).
 
 - New instructions `place_sell_order`, `sell_leg`, `tidy_sell`, `close_sell_order`. See
   "Instructions", and "A sale with one signature" for the flow.
@@ -42,8 +41,8 @@ with 101 (unknown instruction).
 Four new instructions and one new account. A holder signs one transaction, the pay-in and
 an order, and a buyer named in the order does the six swaps. Every older instruction has
 the same accounts, data and codes as before, and cards made before the upgrade work
-unchanged. This is the build that is live on mainnet now (source commit
-`72e39d5d0a5d99ad838f87fcd3d38b9dbfcff2d6`).
+unchanged. Source commit `72e39d5d0a5d99ad838f87fcd3d38b9dbfcff2d6`, since replaced on mainnet
+by the build with the one-signature sale.
 
 - New instructions `place_order`, `fill_leg`, `tidy`, `close_order`. See "Instructions".
 - New account `Order`, 217 bytes, the same length as a card. Tell them apart by the first
